@@ -2,10 +2,10 @@ name: Deploy Leaguezz V43
 
 # Everything works in the app. This only deploys the contract.
 # Contract only pays winner address from app.
+# FIX: pip package 'algosdk' was renamed to 'py-algorand-sdk'. Old name = no matching distribution.
 # Set in GitHub repo > Settings > Secrets and variables > Actions:
 #   DEPLOYER_MNEMONIC = your 25-word deployer mnemonic (never commit it)
-#   NETWORK = testnet (change to mainnet after test passes)
-# Run: Actions > Deploy Leaguezz V43 > Run workflow
+# Run: Actions > Deploy Leaguezz V43 > Run workflow > network = testnet
 
 on:
   workflow_dispatch:
@@ -23,7 +23,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install pyteal algosdk
+      - name: Install deps (FIXED)
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyteal py-algorand-sdk
       - name: Deploy V43
         env:
           NETWORK: ${{ inputs.network }}
