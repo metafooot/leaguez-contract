@@ -1,10 +1,12 @@
 name: Deploy Leaguezz V43
 
-# SELF-CONTAINED - NO UPLOADS NEEDED.
+# AUTO-RUN - NO "Run workflow" BUTTON NEEDED.
+# Just commit this file, it deploys by itself.
 # Everything works in the app. This only deploys the contract.
 # Contract only pays winner address from app.
-# You only need this ONE file at .github/workflows/deploy-v43.yml
-# Set Secret DEPLOYER_MNEMONIC once, then Run workflow > testnet.
+# Put this content in the file you already have: .github/workflows/deploy-testnet.yml
+# (or in .github/workflows/deploy-v43.yml - either name works)
+# Set Secret DEPLOYER_MNEMONIC once.
 
 on:
   workflow_dispatch:
@@ -13,6 +15,11 @@ on:
         description: 'testnet or mainnet'
         required: true
         default: 'testnet'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/deploy-v43.yml'
+      - '.github/workflows/deploy-testnet.yml'
 
 jobs:
   deploy:
@@ -503,8 +510,8 @@ PYEOF_DEPLOY
         run: |
           python -m pip install --upgrade pip
           pip install pyteal py-algorand-sdk
-      - name: Deploy V43
+      - name: Deploy V43 Testnet
         env:
-          NETWORK: ${{ inputs.network }}
+          NETWORK: testnet
           DEPLOYER_MNEMONIC: ${{ secrets.DEPLOYER_MNEMONIC }}
         run: python deploy-V43-FINAL.py
