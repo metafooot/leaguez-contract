@@ -1,8 +1,9 @@
 name: Deploy Leaguezz V43
 
-# FIXED4 - My fault check. This version counts the secret 2 ways (shell + python) so we can see if MY code was wrong.
-# Just commit this file, it deploys by itself.
-# Put this content in: .github/workflows/deploy-testnet.yml
+# FIXED5 - Count in SAME step as deploy, so no timing difference.
+# If shell says 25 but Python says 3 in the SAME run, my Python is buggy.
+# If both say 3 in this run but Find said 25, secret is flipping.
+# Put this in: .github/workflows/deploy-testnet.yml
 
 on:
   workflow_dispatch:
@@ -34,20 +35,14 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install pyteal py-algorand-sdk
-      - name: Check secret - SHELL method (not my Python)
-        env:
-          DEPLOYER_MNEMONIC: ${ secrets.DEPLOYER_MNEMONIC }
-        run: |
-          echo "Shell wc -w count:"
-          printf '%s' "$DEPLOYER_MNEMONIC" | wc -w
-          echo "Shell char count:"
-          printf '%s' "$DEPLOYER_MNEMONIC" | wc -c
-          echo "Python count:"
-          python3 -c "import os; print(len(os.environ.get('DEPLOYER_MNEMONIC','').split()))"
-          echo "If both say 3, the secret saved in GitHub really is 3 words, not my code."
-          echo "If shell says 25 and python says 3, my code was wrong."
-      - name: Deploy V43 Testnet
+      - name: Deploy V43 Testnet - count in SAME step
         env:
           NETWORK: testnet
           DEPLOYER_MNEMONIC: ${ secrets.DEPLOYER_MNEMONIC }
-        run: python deploy-V43-FINAL.py
+        run: |
+          echo "=== SAME STEP, SAME SECRET, SAME TIME ==="
+          echo -n "SHELL wc -w: "; printf '%s' "$DEPLOYER_MNEMONIC" | wc -w
+          echo -n "SHELL chars: "; printf '%s' "$DEPLOYER_MNEMONIC" | wc -c
+          echo -n "PYTHON count: "; python3 -c "import os; print(len(os.environ.get('DEPLOYER_MNEMONIC','').split()))"
+          echo "=== NOW DEPLOY ==="
+          python deploy-V43-FINAL.py
