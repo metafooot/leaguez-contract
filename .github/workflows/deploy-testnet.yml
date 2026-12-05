@@ -2,10 +2,11 @@ name: Deploy Leaguezz V43
 
 # Everything works in the app. This only deploys the contract.
 # Contract only pays winner address from app.
-# FIX: pip package 'algosdk' was renamed to 'py-algorand-sdk'. Old name = no matching distribution.
-# Set in GitHub repo > Settings > Secrets and variables > Actions:
-#   DEPLOYER_MNEMONIC = your 25-word deployer mnemonic (never commit it)
-# Run: Actions > Deploy Leaguezz V43 > Run workflow > network = testnet
+# FIX2: deploy file was missing from repo root. This workflow now lists files first so you can see it.
+# You MUST have these 2 files in repo ROOT (not in a folder):
+#   contract-V43-FINAL.py
+#   deploy-V43-FINAL.py
+# Plus this file at: .github/workflows/deploy-v43.yml
 
 on:
   workflow_dispatch:
@@ -23,6 +24,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Show repo files
+        run: |
+          pwd
+          ls -la
+          echo "--- check needed files ---"
+          ls -la deploy-V43-FINAL.py contract-V43-FINAL.py || echo "MISSING: upload the 2 files to repo root"
       - name: Install deps (FIXED)
         run: |
           python -m pip install --upgrade pip
