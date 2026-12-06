@@ -8,14 +8,14 @@
 # Usage:
 #   NETWORK=testnet DEPLOYER_MNEMONIC="..." python deploy-V43.py
 #   NETWORK=mainnet DEPLOYER_MNEMONIC="..." python deploy-V43.py
-# Mainnet: also edit contract-V43-FINAL.py USDC_ID to 31566704 before deploy.
+# Mainnet: also edit contract.py USDC_ID to 31566704 before deploy.
 # After deploy, paste New App ID + App Address into LeaguezzContract-V43.java
 # Testnet App ID goes to TESTNET_APP_ID, Mainnet App ID goes to MAINNET_APP_ID.
 # Old App 777291718 stays for old bets. Do NOT delete it.
 import os, sys, base64
 sys.path.insert(0, ".")
 import importlib.util
-_spec = importlib.util.spec_from_file_location("contract_v43_final", os.path.join(os.path.dirname(__file__), "contract-V43-FINAL.py"))
+_spec = importlib.util.spec_from_file_location("contract_simple", os.path.join(os.path.dirname(__file__), "contract.py"))
 _mod = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(_mod)
 approval = _mod.approval; clear = _mod.clear
 from pyteal import compileTeal, Mode
@@ -47,7 +47,7 @@ def main():
     addr = account.address_from_private_key(sk)
     print(f"Network: {network}")
     print("Deployer (will become admin + fee_receiver):", addr)
-    print(f"USDC_ID: {usdc_id} - make sure contract-V43-FINAL.py uses same ID")
+    print(f"USDC_ID: {usdc_id} - make sure contract.py uses same ID")
     client = algod.AlgodClient("", algod_url)
     params = client.suggested_params()
     params.fee = 3000
