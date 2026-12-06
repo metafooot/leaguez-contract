@@ -34,10 +34,15 @@ def main():
     else:
         algod_url = "https://mainnet-api.algonode.cloud"
         usdc_id = 31566704
-    m = os.environ.get("DEPLOYER_MNEMONIC", "").strip()
+    m = os.environ.get("DEPLOYER_MNEMONIC", "").strip().replace('"','').replace("'","")
+    # Normalize: collapse newlines / extra spaces to single spaces - GitHub secrets often have a trailing newline
+    m = " ".join(m.split())
     if not m:
-        print("ERROR: Set DEPLOYER_MNEMONIC env var first")
-        return
+        raise SystemExit("ERROR: DEPLOYER_MNEMONIC is empty")
+    wc = len(m.split())
+    print(f"Secret word count: {wc} (must be 25)")
+    if wc != 25:
+        raise SystemExit(f"ERROR: DEPLOYER_MNEMONIC has {wc} words, not 25.")
     sk = mnemonic.to_private_key(m)
     addr = account.address_from_private_key(sk)
     print(f"Network: {network}")
