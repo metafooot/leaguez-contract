@@ -168,7 +168,9 @@ def approval():
         Itob(NO_PROPOSAL),
         Itob(NO_PROPOSAL),
     )
+    create_box_len = BoxLen(create_box)
     on_create_bet = Seq(
+        create_box_len,
         Assert(Txn.application_args.length() == Int(3)),
         Assert(is_valid_pick(create_pick)),
         Assert(And(create_stake >= MIN_STAKE, create_stake <= MAX_STAKE)),
@@ -178,7 +180,7 @@ def approval():
         Assert(Gtxn[1].sender() == Txn.sender()),
         Assert(Gtxn[1].asset_receiver() == Global.current_application_address()),
         Assert(Gtxn[1].asset_amount() == create_stake),
-        Assert(Not(BoxLen(create_box).hasValue())),
+        Assert(Not(create_box_len.hasValue())),
         Pop(BoxCreate(create_box, Int(112))),
         BoxPut(create_box, create_value),
         App.globalPut(Bytes("bet_count"), create_bet_id + Int(1)),
@@ -195,6 +197,7 @@ def approval():
     join_creator_pick = Btoi(Extract(join_box_val.value(), Int(64), Int(8)))
     join_stake = Btoi(Extract(join_box_val.value(), Int(80), Int(8)))
     on_join = Seq(
+        join_box_val,
         Assert(Txn.application_args.length() == Int(3)),
         Assert(is_valid_pick(join_pick)),
         Assert(join_box_val.hasValue()),
@@ -228,6 +231,7 @@ def approval():
     # 0 = creator called, 1 = joiner called. Caller must be creator or joiner.
     prop_caller_code = If(Txn.sender() == prop_creator, Int(0), Int(1))
     on_propose = Seq(
+        prop_val,
         Assert(Txn.application_args.length() == Int(3)),
         Assert(prop_val.hasValue()),
         Assert(prop_status == Int(1)),  # ONLY matched. Open -> refund. Disputed -> admin_settle.
@@ -272,6 +276,7 @@ def approval():
     admin_addr = App.globalGet(Bytes("admin"))
     admin_fee_recv = App.globalGet(Bytes("fee_receiver"))
     on_admin_settle = Seq(
+        admin_val,
         Assert(Txn.application_args.length() == Int(3)),
         Assert(admin_val.hasValue()),
         Assert(Txn.sender() == admin_addr),
@@ -283,6 +288,7 @@ def approval():
 
     # ---- PAYOUT alias - admin only, same as admin_settle, for old app compat ----
     on_payout_alias = Seq(
+        admin_val,
         Assert(Txn.application_args.length() == Int(3)),
         Assert(admin_val.hasValue()),
         Assert(Txn.sender() == admin_addr),
@@ -300,6 +306,7 @@ def approval():
     refund_stake = Btoi(Extract(refund_val.value(), Int(80), Int(8)))
     refund_status = Btoi(Extract(refund_val.value(), Int(88), Int(8)))
     on_refund = Seq(
+        refund_val,
         Assert(Txn.application_args.length() == Int(2)),
         Assert(refund_val.hasValue()),
         Assert(refund_status == Int(0)),
