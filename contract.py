@@ -56,7 +56,6 @@ def pick_from_str(s):
 def is_valid_pick(p):
     return And(p >= Int(0), p <= Int(2))
 
-@Subroutine(TealType.none)
 def payout_seq(winner_code, creator, joiner, stake, fee_recv, box):
     # Pays winner or refunds both. Sets status 2 (settled) or 3 (refunded).
     # winner_code: 0=creator, 1=joiner, 2=refund both
