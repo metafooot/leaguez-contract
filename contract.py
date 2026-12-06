@@ -56,6 +56,7 @@ def pick_from_str(s):
 def is_valid_pick(p):
     return And(p >= Int(0), p <= Int(2))
 
+@Subroutine(TealType.none)
 def payout_seq(winner_code, creator, joiner, stake, fee_recv, box):
     # Pays winner or refunds both. Sets status 2 (settled) or 3 (refunded).
     # winner_code: 0=creator, 1=joiner, 2=refund both
@@ -286,18 +287,7 @@ def approval():
         payout_seq(admin_code, admin_creator, admin_joiner, admin_stake, admin_fee_recv, admin_box),
     )
 
-    # ---- PAYOUT alias - admin only, same as admin_settle, for old app compat ----
-    on_payout_alias = Seq(
-        admin_val,
-        Assert(Txn.application_args.length() == Int(3)),
-        Assert(admin_val.hasValue()),
-        Assert(Txn.sender() == admin_addr),
-        Assert(Or(admin_status == Int(1), admin_status == Int(4))),
-        Assert(Or(Or(admin_code == Int(0), admin_code == Int(1)), admin_code == Int(2))),
-        Assert(Global.group_size() == Int(1)),
-        payout_seq(admin_code, admin_creator, admin_joiner, admin_stake, admin_fee_recv, admin_box),
-    )
-
+    # payout is same as admin_settle - handled in Cond via Or(), no duplicate code
     # ---- REFUND - OPEN only, creator only, no fee ----
     refund_bet_id = Btoi(Txn.application_args[1])
     refund_box = Itob(refund_bet_id)
@@ -350,8 +340,7 @@ def approval():
         [method == Bytes("create"), on_create_bet],
         [method == Bytes("join"), on_join],
         [method == Bytes("propose"), on_propose],
-        [method == Bytes("admin_settle"), on_admin_settle],
-        [method == Bytes("payout"), on_payout_alias],
+        [Or(method == Bytes("admin_settle"), method == Bytes("payout")), on_admin_settle],
         [method == Bytes("refund"), on_refund],
         [method == Bytes("set_admin"), on_set_admin],
         [method == Bytes("set_fee"), on_set_fee],
