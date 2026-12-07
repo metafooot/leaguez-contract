@@ -1,4 +1,4 @@
-# Leaguezz - V43 FINAL - BOTH AGREE PAYOUT - GitHub Deploy
+# Leaguezz - V44 ONE-PRESS SETTLE - GitHub Deploy
 # Everything works in the APP. GitHub contract ONLY pays.
 # App reads Turso score, both players propose same winner in app, contract pays winner address.
 # Contract never reads Turso, never decides winner. It only needs the winner ADDRESS to pay.
@@ -10,12 +10,10 @@
 # How it works, in plain words:
 #   1. Creator creates, joiner joins, money in safe box. Status = matched.
 #   2. Match finishes, score in Turso, e.g. 2-1 = HOME.
-#   3. Creator taps SETTLE, app shows Turso score + winner. Creator proposes: winner = creator.
-#      Contract stores: proposedWinner = creator, proposer = creator. No money moves yet. Waiting.
-#   4. Joiner taps SETTLE, app shows SAME Turso score. Joiner proposes: winner = creator.
-#      Contract sees: second person agrees with first. NOW it pays creator. Status = settled.
-#   5. If joiner proposes a DIFFERENT winner, contract sets status = disputed. No money moves.
-#      Admin taps ADMIN SETTLE, checks Turso score, pays real winner.
+#   3. Winner taps SETTLE (or anyone taps), app shows Turso score + winner. App proposes: winner = Turso winner.
+#      Contract PAYS Turso winner NOW. No waiting. Status = settled. One press is enough.
+#   4. If Turso winner is Creator, Creator pressing pays Creator. Joiner pressing also pays Creator (presser != winner).
+#   5. If no one presses, admin can ADMIN SETTLE with Turso winner.
 #   6. Refund both = winnerCode 2. Both must agree on 2. Then each gets stake back, no fee.
 #
 # Box layout (112 bytes) - V42 was 96, V43 adds 16 for proposal:
@@ -31,7 +29,7 @@
 # Methods:
 #   create      : ["create", pickStr, stakeMicro] + Group[1] USDC pay to app
 #   join        : ["join", betId, pickStr] + Group[1] USDC pay to app
-#   propose     : ["propose", betId, winnerCode] - creator OR joiner only, matched only. First propose stores, second same = payout, second different = disputed.
+#   propose     : ["propose", betId, winnerCode] - V44 ONE-PRESS: creator OR joiner, matched only. First propose PAYS Turso winner immediately. No second press needed.
 #   admin_settle: ["admin_settle", betId, winnerCode] - ADMIN ONLY, matched or disputed. Pays winner. Used when disagree or one never confirms.
 #   payout      : ["payout", betId, winnerCode] - ADMIN ONLY alias to admin_settle, for old app compat.
 #   refund      : ["refund", betId] - OPEN only, creator only, no fee. Matched bets use propose mode 2.
@@ -230,38 +228,19 @@ def approval():
     prop_fee_recv = App.globalGet(Bytes("fee_receiver"))
     # 0 = creator called, 1 = joiner called. Caller must be creator or joiner.
     prop_caller_code = If(Txn.sender() == prop_creator, Int(0), Int(1))
+    # V44 ONE-PRESS: First propose pays Turso winner immediately. No waiting for second.
+    # Presser != winner. Whoever presses triggers payout to Turso winner.
+    # Winner can press alone, loser cannot stall by not pressing.
+    # App always proposes Turso winner, so pressing pays Turso winner, not presser.
     on_propose = Seq(
         prop_val,
         Assert(Txn.application_args.length() == Int(3)),
         Assert(prop_val.hasValue()),
-        Assert(prop_status == Int(1)),  # ONLY matched. Open -> refund. Disputed -> admin_settle.
+        Assert(prop_status == Int(1)),  # ONLY matched. Open -> refund. Admin -> admin_settle.
         Assert(Or(Txn.sender() == prop_creator, Txn.sender() == prop_joiner)),
         Assert(Or(Or(prop_code == Int(0), prop_code == Int(1)), prop_code == Int(2))),
         Assert(Global.group_size() == Int(1)),
-        If(prop_prev_proposer == NO_PROPOSAL,
-            # First propose: store it, wait for other. No money moves.
-            Seq(
-                BoxReplace(prop_box, Int(96), Itob(prop_code)),
-                BoxReplace(prop_box, Int(104), Itob(prop_caller_code)),
-                Approve(),
-            ),
-            If(prop_prev_proposer == prop_caller_code,
-                # Same person again: allow changing mind before other confirms.
-                Seq(
-                    BoxReplace(prop_box, Int(96), Itob(prop_code)),
-                    Approve(),
-                ),
-                If(prop_prev_winner == prop_code,
-                    # Second person agrees with first: PAY NOW.
-                    payout_seq(prop_code, prop_creator, prop_joiner, prop_stake, prop_fee_recv, prop_box),
-                    # Second person disagrees: DISPUTED. No money moves. Admin steps in.
-                    Seq(
-                        BoxReplace(prop_box, Int(88), Itob(Int(4))),
-                        Approve(),
-                    ),
-                ),
-            ),
-        ),
+        payout_seq(prop_code, prop_creator, prop_joiner, prop_stake, prop_fee_recv, prop_box),
     )
 
     # ---- ADMIN SETTLE - only when matched or disputed. Pays winner. ----
