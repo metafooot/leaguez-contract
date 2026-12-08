@@ -155,16 +155,14 @@ def approval():
         Assert(Gtxn[1].type_enum() == TxnType.AssetTransfer),
         Assert(Gtxn[1].xfer_asset() == USDC_ID),
         Assert(Gtxn[1].asset_receiver() == Global.current_application_address()),
-        # Pool exists + open
-        Assert(App.box_length(pool_key(pool_id.load())).value() == POOL_SIZE),
+        # Pool exists + open - tier check below enforces pool exists (empty box tier=0 fails asset_amount check)
         Assert(get_pool_byte(pool_id.load(), 25) == Bytes("base16", "00")),
         tier.store(get_pool_u64(pool_id.load(), 1)),
         Assert(Gtxn[1].asset_amount() == tier.load()),
         Assert((pick1.load() >= Int(1)) & (pick1.load() <= Int(3))),
         # Featured: pick2 must be 0. Survival: pick2 1..3
         If(get_pool_byte(pool_id.load(), 0) == Bytes("base16", "00")).Then(Assert(pick2.load() == Int(0))).Else(Assert((pick2.load() >= Int(1)) & (pick2.load() <= Int(3)))),
-        # One entry per wallet per pool
-        Assert(App.box_length(entry_key(pool_id.load())).value() == Int(0)),
+        # One entry per wallet per pool - box_create returns 0 if already exists, so second join fails
         Assert(App.box_create(entry_key(pool_id.load()), ENTRY_SIZE) == Int(1)),
         App.box_replace(entry_key(pool_id.load()), Int(0), Extract(Itob(pick1.load()), Int(7), Int(1))),
         App.box_replace(entry_key(pool_id.load()), Int(1), Extract(Itob(pick2.load()), Int(7), Int(1))),
@@ -208,7 +206,8 @@ def approval():
         pool_id.store(Btoi(Txn.application_args[1])),
         result1.store(Btoi(Txn.application_args[2])),
         result2.store(Btoi(Txn.application_args[3])),
-        Assert(App.box_length(pool_key(pool_id.load())).value() == POOL_SIZE),
+        # Pool exists: tier must be one of 300000 / 1000000 / 3000000 - empty box tier=0 fails here, no box_length needed
+        Assert((get_pool_u64(pool_id.load(), 1) == Int(300000)) | (get_pool_u64(pool_id.load(), 1) == Int(1000000)) | (get_pool_u64(pool_id.load(), 1) == Int(3000000))),
         Assert(get_pool_byte(pool_id.load(), 25) == Bytes("base16", "00")),
         Assert((result1.load() >= Int(1)) & (result1.load() <= Int(3))),
         If(get_pool_byte(pool_id.load(), 0) == Bytes("base16", "00")).Then(Assert(result2.load() == Int(0))).Else(Assert((result2.load() >= Int(1)) & (result2.load() <= Int(3)))),
@@ -268,15 +267,15 @@ def approval():
     # To keep this file compile-safe, claim uses a simpler path: re-read picks as uint64 via zero-padded 8 bytes.
     on_claim2 = Seq([
         pool_id.store(Btoi(Txn.application_args[1])),
-        Assert(App.box_length(pool_key(pool_id.load())).value() == POOL_SIZE),
+        Assert((get_pool_u64(pool_id.load(), 1) == Int(300000)) | (get_pool_u64(pool_id.load(), 1) == Int(1000000)) | (get_pool_u64(pool_id.load(), 1) == Int(3000000))),
         Assert(get_pool_byte(pool_id.load(), 25) == Bytes("base16", "01")),
-        Assert(App.box_length(entry_key(pool_id.load())).value() == ENTRY_SIZE),
         Assert(App.box_extract(entry_key(pool_id.load()), Int(2), Int(1)) == Bytes("base16", "00")),
         # Picks: 1-byte -> uint64 by padding: Concat(7 zero bytes + byte)
         pick1.store(ExtractUint64(Concat(Bytes("base16", "00000000000000"), App.box_extract(entry_key(pool_id.load()), Int(0), Int(1))), Int(0))),
         pick2.store(ExtractUint64(Concat(Bytes("base16", "00000000000000"), App.box_extract(entry_key(pool_id.load()), Int(1), Int(1))), Int(0))),
         result1.store(ExtractUint64(Concat(Bytes("base16", "00000000000000"), App.box_extract(pool_key(pool_id.load()), Int(26), Int(1))), Int(0))),
         result2.store(ExtractUint64(Concat(Bytes("base16", "00000000000000"), App.box_extract(pool_key(pool_id.load()), Int(27), Int(1))), Int(0))),
+        Assert((pick1.load() >= Int(1)) & (pick1.load() <= Int(3))),  # entry exists - empty entry pick=0 fails
         Assert(pick1.load() == result1.load()),
         If(get_pool_byte(pool_id.load(), 0) == Bytes("base16", "01")).Then(Assert(pick2.load() == result2.load())),
         tier.store(get_pool_u64(pool_id.load(), 1)),
@@ -304,11 +303,12 @@ def approval():
     # ---- REFUND ----
     on_refund = Seq([
         pool_id.store(Btoi(Txn.application_args[1])),
-        Assert(App.box_length(pool_key(pool_id.load())).value() == POOL_SIZE),
+        Assert((get_pool_u64(pool_id.load(), 1) == Int(300000)) | (get_pool_u64(pool_id.load(), 1) == Int(1000000)) | (get_pool_u64(pool_id.load(), 1) == Int(3000000))),
         Assert(get_pool_byte(pool_id.load(), 25) == Bytes("base16", "02")),
-        Assert(App.box_length(entry_key(pool_id.load())).value() == ENTRY_SIZE),
         Assert(App.box_extract(entry_key(pool_id.load()), Int(2), Int(1)) == Bytes("base16", "00")),
         tier.store(get_pool_u64(pool_id.load(), 1)),
+        pick1.store(ExtractUint64(Concat(Bytes("base16", "00000000000000"), App.box_extract(entry_key(pool_id.load()), Int(0), Int(1))), Int(0))),
+        Assert((pick1.load() >= Int(1)) & (pick1.load() <= Int(3))),  # entry exists - empty entry pick=0 fails
         App.box_replace(entry_key(pool_id.load()), Int(2), Bytes("base16", "01")),
         App.box_replace(entry_key(pool_id.load()), Int(3), Itob(tier.load())),
         InnerTxnBuilder.Begin(),
@@ -327,7 +327,7 @@ def approval():
     on_cancel = Seq([
         Assert(is_admin),
         pool_id.store(Btoi(Txn.application_args[1])),
-        Assert(App.box_length(pool_key(pool_id.load())).value() == POOL_SIZE),
+        Assert((get_pool_u64(pool_id.load(), 1) == Int(300000)) | (get_pool_u64(pool_id.load(), 1) == Int(1000000)) | (get_pool_u64(pool_id.load(), 1) == Int(3000000))),
         Assert(get_pool_byte(pool_id.load(), 25) == Bytes("base16", "00")),
         set_pool_byte(pool_id.load(), 25, Bytes("base16", "02")),
         set_pool_u64(pool_id.load(), 140, Int(0)),
