@@ -1,4 +1,4 @@
-# Deploy Leaguezz V44 ONE-PRESS - GitHub Deploy
+# Deploy Leaguezz V43 FINAL - GitHub Deploy
 # Everything in app. Contract only pays winner address.
 # GitHub: set Secrets DEPLOYER_MNEMONIC + NETWORK=testnet, run workflow deploy-v43.yml
 # Local: NETWORK=testnet DEPLOYER_MNEMONIC="..." python deploy-V43-FINAL.py
@@ -58,8 +58,7 @@ def main():
     comp_clear = client.compile(clear_teal)
     approval_prog = base64.b64decode(comp_approval["result"])
     clear_prog = base64.b64decode(comp_clear["result"])
-    # Global: 1 uint (bet_count) + 2 bytes (admin, fee_receiver)
-    txn = ApplicationCreateTxn(sender=addr, sp=params, on_complete=0, approval_program=approval_prog, clear_program=clear_prog, global_schema=StateSchema(1, 2), local_schema=StateSchema(0, 0))
+    txn = ApplicationCreateTxn(sender=addr, sp=params, on_complete=0, approval_program=approval_prog, clear_program=clear_prog, global_schema=StateSchema(3, 0), local_schema=StateSchema(0, 0))
     signed = txn.sign(sk)
     txid = client.send_transaction(signed)
     print("Create tx:", txid)
@@ -101,13 +100,13 @@ def main():
     print("Old App 777291718 stays for old bets. Test $0.30 create on NEW App before mainnet.")
     # Save result so you can copy it without scrolling
     try:
-        with open(f"V44-DEPLOY-{network}.txt","w") as f:
+        with open(f"V43-DEPLOY-{network}.txt","w") as f:
             f.write(f"Network: {network}\nNew App ID: {app_id}\nNew App Address: {app_addr}\nAdmin = Deployer: {addr}\n")
             if network=="testnet":
                 f.write(f"TESTNET_APP_ID = {app_id}L;\nTESTNET_APP_ADDRESS = \"{app_addr}\";\nTESTNET_ADMIN_ADDRESS = \"{addr}\";\n")
             else:
                 f.write(f"MAINNET_APP_ID = {app_id}L;\nMAINNET_APP_ADDRESS = \"{app_addr}\";\nMAINNET_ADMIN_ADDRESS = \"{addr}\";\n")
-        print(f"Saved to V44-DEPLOY-{network}.txt")
+        print(f"Saved to V43-DEPLOY-{network}.txt")
     except Exception as e:
         print("Could not save file:", e)
 
