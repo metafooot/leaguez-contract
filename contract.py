@@ -86,7 +86,6 @@ def approval():
     # ---- CREATE ----
     on_create = Seq([
         App.globalPut(Bytes("admin"), Txn.sender()),
-        App.globalPut(Bytes("fee_receiver"), Txn.sender()),
         App.globalPut(Bytes("fee_bps"), FEE_BPS),
         App.globalPut(Bytes("pool_count"), Int(0)),
         Approve(),
@@ -163,9 +162,10 @@ def approval():
         Assert(get_pool_byte(pool_id.load(), 25) == Bytes("base16", "00")),
         tier.store(get_pool_u64(pool_id.load(), 1)),
         Assert(Gtxn[1].asset_amount() == tier.load()),
+        pool_type.store(ExtractUint64(Concat(Bytes("base16", "00000000000000"), get_pool_byte(pool_id.load(), 0)), Int(0))),
         Assert((pick1.load() >= Int(1)) & (pick1.load() <= Int(3))),
         # Featured: pick2 must be 0. Survival: pick2 1..3
-        If(get_pool_byte(pool_id.load(), 0) == Bytes("base16", "00")).Then(Assert(pick2.load() == Int(0))).Else(Assert((pick2.load() >= Int(1)) & (pick2.load() <= Int(3)))),
+        If(pool_type.load() == Int(0)).Then(Assert(pick2.load() == Int(0))).Else(Assert((pick2.load() >= Int(1)) & (pick2.load() <= Int(3)))),
         # One entry per wallet per pool - box_create returns 0 if already exists, so second join fails
         Assert(App.box_create(entry_key(pool_id.load()), ENTRY_SIZE) == Int(1)),
         App.box_replace(entry_key(pool_id.load()), Int(0), Extract(Itob(pick1.load()), Int(7), Int(1))),
@@ -175,26 +175,28 @@ def approval():
         total_pool.store(get_pool_u64(pool_id.load(), 28) + tier.load()),
         set_pool_u64(pool_id.load(), 28, total_pool.load()),
         set_pool_u64(pool_id.load(), 164, get_pool_u64(pool_id.load(), 164) + Int(1)),
-        # Featured totals
-        If(get_pool_byte(pool_id.load(), 0) == Bytes("base16", "00")).Then(Seq([
+        # Featured totals - reuse pool_type
+        If(pool_type.load() == Int(0)).Then(Seq([
             If(pick1.load() == Int(1)).Then(Seq([
-                If(get_pool_u64(pool_id.load(), 44) == Int(0)).Then(set_pool_u64(pool_id.load(), 172, get_pool_u64(pool_id.load(), 172) + Int(1))),
-                set_pool_u64(pool_id.load(), 44, get_pool_u64(pool_id.load(), 44) + tier.load()),
+                total_pool.store(get_pool_u64(pool_id.load(), 44)),
+                If(total_pool.load() == Int(0)).Then(set_pool_u64(pool_id.load(), 172, get_pool_u64(pool_id.load(), 172) + Int(1))),
+                set_pool_u64(pool_id.load(), 44, total_pool.load() + tier.load()),
             ])),
             If(pick1.load() == Int(2)).Then(Seq([
-                If(get_pool_u64(pool_id.load(), 52) == Int(0)).Then(set_pool_u64(pool_id.load(), 172, get_pool_u64(pool_id.load(), 172) + Int(1))),
-                set_pool_u64(pool_id.load(), 52, get_pool_u64(pool_id.load(), 52) + tier.load()),
+                total_pool.store(get_pool_u64(pool_id.load(), 52)),
+                If(total_pool.load() == Int(0)).Then(set_pool_u64(pool_id.load(), 172, get_pool_u64(pool_id.load(), 172) + Int(1))),
+                set_pool_u64(pool_id.load(), 52, total_pool.load() + tier.load()),
             ])),
             If(pick1.load() == Int(3)).Then(Seq([
-                If(get_pool_u64(pool_id.load(), 60) == Int(0)).Then(set_pool_u64(pool_id.load(), 172, get_pool_u64(pool_id.load(), 172) + Int(1))),
-                set_pool_u64(pool_id.load(), 60, get_pool_u64(pool_id.load(), 60) + tier.load()),
+                total_pool.store(get_pool_u64(pool_id.load(), 60)),
+                If(total_pool.load() == Int(0)).Then(set_pool_u64(pool_id.load(), 172, get_pool_u64(pool_id.load(), 172) + Int(1))),
+                set_pool_u64(pool_id.load(), 60, total_pool.load() + tier.load()),
             ])),
         ])).Else(Seq([
             # Survival combo idx = (pick1-1)*3 + (pick2-1)  0..8, offset 68 + idx*8
             combo_idx.store((pick1.load() - Int(1)) * Int(3) + (pick2.load() - Int(1))),
             combo_off.store(Int(68) + combo_idx.load() * Int(8)),
-            combo_total.store(get_pool_u64(pool_id.load(), 68) + Int(0)),  # placeholder, replaced below via box_extract at combo_off
-            # Read combo total at dynamic offset: use box_extract with combo_off
+            # Read combo total at dynamic offset
             combo_total.store(ExtractUint64(App.box_extract(pool_key(pool_id.load()), combo_off.load(), Int(8)), Int(0))),
             If(combo_total.load() == Int(0)).Then(set_pool_u64(pool_id.load(), 172, get_pool_u64(pool_id.load(), 172) + Int(1))),
             App.box_replace(pool_key(pool_id.load()), combo_off.load(), Itob(combo_total.load() + tier.load())),
@@ -220,18 +222,20 @@ def approval():
         combo_idx.store(Int(0)),
         combo_off.store(Int(0)),
         combo_total.store(Int(0)),
-        # Pool exists: tier must be one of 300000 / 1000000 / 3000000 - empty box tier=0 fails here, no box_length needed
-        Assert((get_pool_u64(pool_id.load(), 1) == Int(300000)) | (get_pool_u64(pool_id.load(), 1) == Int(1000000)) | (get_pool_u64(pool_id.load(), 1) == Int(3000000))),
+        # Pool exists: tier !=0 - empty box tier=0 fails, 1 extract not 3
+        tier.store(get_pool_u64(pool_id.load(), 1)),
+        Assert(tier.load() != Int(0)),
+        pool_type.store(ExtractUint64(Concat(Bytes("base16", "00000000000000"), get_pool_byte(pool_id.load(), 0)), Int(0))),
         Assert(get_pool_byte(pool_id.load(), 25) == Bytes("base16", "00")),
         Assert((result1.load() >= Int(1)) & (result1.load() <= Int(3))),
-        If(get_pool_byte(pool_id.load(), 0) == Bytes("base16", "00")).Then(Assert(result2.load() == Int(0))).Else(Assert((result2.load() >= Int(1)) & (result2.load() <= Int(3)))),
+        If(pool_type.load() == Int(0)).Then(Assert(result2.load() == Int(0))).Else(Assert((result2.load() >= Int(1)) & (result2.load() <= Int(3)))),
         set_pool_byte(pool_id.load(), 26, Extract(Itob(result1.load()), Int(7), Int(1))),
         set_pool_byte(pool_id.load(), 27, Extract(Itob(result2.load()), Int(7), Int(1))),
         total_pool.store(get_pool_u64(pool_id.load(), 28)),
         rollover_in.store(get_pool_u64(pool_id.load(), 36)),
         distinct.store(get_pool_u64(pool_id.load(), 172)),
-        # Winning total
-        If(get_pool_byte(pool_id.load(), 0) == Bytes("base16", "00")).Then(Seq([
+        # Winning total - reuse pool_type
+        If(pool_type.load() == Int(0)).Then(Seq([
             If(result1.load() == Int(1)).Then(winning_total.store(get_pool_u64(pool_id.load(), 44))),
             If(result1.load() == Int(2)).Then(winning_total.store(get_pool_u64(pool_id.load(), 52))),
             If(result1.load() == Int(3)).Then(winning_total.store(get_pool_u64(pool_id.load(), 60))),
@@ -249,7 +253,7 @@ def approval():
             set_pool_u64(pool_id.load(), 148, Int(0)),
         ])).ElseIf(winning_total.load() == Int(0)).Then(Seq([
             # No winners
-            If(get_pool_byte(pool_id.load(), 0) == Bytes("base16", "01")).Then(Seq([
+            If(pool_type.load() == Int(1)).Then(Seq([
                 # Survival: rollover, no fee, funds stay
                 set_pool_byte(pool_id.load(), 25, Bytes("base16", "03")),
                 set_pool_u64(pool_id.load(), 140, Int(0)),
@@ -281,7 +285,8 @@ def approval():
     # To keep this file compile-safe, claim uses a simpler path: re-read picks as uint64 via zero-padded 8 bytes.
     on_claim2 = Seq([
         pool_id.store(Btoi(Txn.application_args[1])),
-        Assert((get_pool_u64(pool_id.load(), 1) == Int(300000)) | (get_pool_u64(pool_id.load(), 1) == Int(1000000)) | (get_pool_u64(pool_id.load(), 1) == Int(3000000))),
+        tier.store(get_pool_u64(pool_id.load(), 1)),
+        Assert(tier.load() != Int(0)),
         Assert(get_pool_byte(pool_id.load(), 25) == Bytes("base16", "01")),
         Assert(App.box_extract(entry_key(pool_id.load()), Int(2), Int(1)) == Bytes("base16", "00")),
         # Picks: 1-byte -> uint64 by padding: Concat(7 zero bytes + byte)
@@ -292,7 +297,6 @@ def approval():
         Assert((pick1.load() >= Int(1)) & (pick1.load() <= Int(3))),  # entry exists - empty entry pick=0 fails
         Assert(pick1.load() == result1.load()),
         If(get_pool_byte(pool_id.load(), 0) == Bytes("base16", "01")).Then(Assert(pick2.load() == result2.load())),
-        tier.store(get_pool_u64(pool_id.load(), 1)),
         winners_share.store(get_pool_u64(pool_id.load(), 148)),
         winning_total.store(get_pool_u64(pool_id.load(), 156)),
         Assert(winning_total.load() > Int(0)),
@@ -317,10 +321,10 @@ def approval():
     # ---- REFUND ----
     on_refund = Seq([
         pool_id.store(Btoi(Txn.application_args[1])),
-        Assert((get_pool_u64(pool_id.load(), 1) == Int(300000)) | (get_pool_u64(pool_id.load(), 1) == Int(1000000)) | (get_pool_u64(pool_id.load(), 1) == Int(3000000))),
+        tier.store(get_pool_u64(pool_id.load(), 1)),
+        Assert(tier.load() != Int(0)),
         Assert(get_pool_byte(pool_id.load(), 25) == Bytes("base16", "02")),
         Assert(App.box_extract(entry_key(pool_id.load()), Int(2), Int(1)) == Bytes("base16", "00")),
-        tier.store(get_pool_u64(pool_id.load(), 1)),
         pick1.store(ExtractUint64(Concat(Bytes("base16", "00000000000000"), App.box_extract(entry_key(pool_id.load()), Int(0), Int(1))), Int(0))),
         Assert((pick1.load() >= Int(1)) & (pick1.load() <= Int(3))),  # entry exists - empty entry pick=0 fails
         App.box_replace(entry_key(pool_id.load()), Int(2), Bytes("base16", "01")),
@@ -341,7 +345,8 @@ def approval():
     on_cancel = Seq([
         Assert(is_admin),
         pool_id.store(Btoi(Txn.application_args[1])),
-        Assert((get_pool_u64(pool_id.load(), 1) == Int(300000)) | (get_pool_u64(pool_id.load(), 1) == Int(1000000)) | (get_pool_u64(pool_id.load(), 1) == Int(3000000))),
+        tier.store(get_pool_u64(pool_id.load(), 1)),
+        Assert(tier.load() != Int(0)),
         Assert(get_pool_byte(pool_id.load(), 25) == Bytes("base16", "00")),
         set_pool_byte(pool_id.load(), 25, Bytes("base16", "02")),
         set_pool_u64(pool_id.load(), 140, Int(0)),
