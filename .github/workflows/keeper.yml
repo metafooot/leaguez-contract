@@ -1,0 +1,14 @@
+name: Keeper - Automatic Settle
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+jobs:
+  keeper:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - run: pip install algosdk
+      - run: NETWORK=${{ vars.NETWORK || 'testnet' }} POOL_APP_ID=${{ secrets.POOL_APP_ID }} DEPLOYER_MNEMONIC="${{ secrets.DEPLOYER_MNEMONIC }}" TURSO_URL="${{ secrets.TURSO_URL }}" TURSO_TOKEN="${{ secrets.TURSO_TOKEN }}" python keeper.py
