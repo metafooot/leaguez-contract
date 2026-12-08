@@ -1,335 +1,355 @@
-# Leaguezz - V44 ONE-PRESS SETTLE - GitHub Deploy
-# Everything works in the APP. GitHub contract ONLY pays.
-# App reads Turso score, both players propose same winner in app, contract pays winner address.
-# Contract never reads Turso, never decides winner. It only needs the winner ADDRESS to pay.
-# Deploy on GitHub: push this file + deploy-V43-FINAL.py, GitHub Action runs deploy with DEPLOYER_MNEMONIC secret.
-# Agreed design: NO automatic helper. NO separate admin app. One app.
-# Both creator and joiner have SETTLE button. Button shows score from Turso, not from person who pressed.
-# Payout ONLY after BOTH agree on same Turso score. Admin steps in only if they disagree.
-#
-# How it works, in plain words:
-#   1. Creator creates, joiner joins, money in safe box. Status = matched.
-#   2. Match finishes, score in Turso, e.g. 2-1 = HOME.
-#   3. Winner taps SETTLE (or anyone taps), app shows Turso score + winner. App proposes: winner = Turso winner.
-#      Contract PAYS Turso winner NOW. No waiting. Status = settled. One press is enough.
-#   4. If Turso winner is Creator, Creator pressing pays Creator. Joiner pressing also pays Creator (presser != winner).
-#   5. If no one presses, admin can ADMIN SETTLE with Turso winner.
-#   6. Refund both = winnerCode 2. Both must agree on 2. Then each gets stake back, no fee.
-#
-# Box layout (112 bytes) - V42 was 96, V43 adds 16 for proposal:
-#   0-31   creator address (32)
-#   32-63  joiner address (32, zeros if none)
-#   64-71  creatorPick uint64 (0=HOME, 1=DRAW, 2=AWAY)
-#   72-79  joinerPick uint64 (255 = none)
-#   80-87  stakeMicro uint64
-#   88-95  status uint64 (0=OPEN, 1=MATCHED, 2=SETTLED, 3=REFUNDED, 4=DISPUTED)
-#   96-103 proposedWinner uint64 (255 = none, 0=creator, 1=joiner, 2=refund)
-#   104-111 proposerCode uint64 (255 = none, 0=creator proposed, 1=joiner proposed)
-# Globals: bet_count, admin, fee_receiver
-# Methods:
-#   create      : ["create", pickStr, stakeMicro] + Group[1] USDC pay to app
-#   join        : ["join", betId, pickStr] + Group[1] USDC pay to app
-#   propose     : ["propose", betId, winnerCode] - V44 ONE-PRESS: creator OR joiner, matched only. First propose PAYS Turso winner immediately. No second press needed.
-#   admin_settle: ["admin_settle", betId, winnerCode] - ADMIN ONLY, matched or disputed. Pays winner. Used when disagree or one never confirms.
-#   payout      : ["payout", betId, winnerCode] - ADMIN ONLY alias to admin_settle, for old app compat.
-#   refund      : ["refund", betId] - OPEN only, creator only, no fee. Matched bets use propose mode 2.
-#   set_admin   : ["set_admin", newAdminAddr] - ADMIN ONLY
-#   set_fee     : ["set_fee", newFeeAddr] - ADMIN ONLY
-# $0.30 min, $1000 max, 5% fee on winner payout, no fee on refund.
-# For Mainnet: USDC_ID = 31566704. For Testnet: 10458941. Change ONE line below before deploy.
+# *** NEW POOL FILE - MAX IS $3 - NO $1000 ***
+# If you see MAX STAKE or MIN STAKE below, you opened the OLD file.
+# In THIS file, search for MAX STAKE = 0 results.
+# Line 1 must say: Leaguezz POOL - Featured + Survival
+# Old file Line 1 says: Leaguezz V43 or V44 1v1
+# Leaguezz POOL - Featured + Survival - Automatic settle, no press
+# Locked design:
+# - Pool, not 1v1. No creator, no joiner, no matching.
+# - One featured per Matchweek (simulation count), chosen by form 50/50.
+# - Cap $3, min $0.30. 3 fixed pools per featured: $0.30, $1, $3.
+# - Featured: 1 Matchweek, 1 pick. Survival: 2 Matchweeks, 2 picks upfront, winners get it all.
+# - Proportional split: payout = stake * winners_share / winning_total. 5% fee once per pool.
+# - Refund, no fee, if <2 distinct outcomes OR everyone picked winner (no loser).
+# - Survival: if no survivors, rollover to next survival pool (no fee). If alone, refund.
+# - Automatic settle: NO settle button. Keeper (keeper.py on GitHub Actions) calls post_result
+#   as soon as Turso / simulation result is known. User only presses Claim once to collect.
+# - Fixtures, tables, rest stay same. App only adds Featured + Survival cards on match home side.
+# USDC: Testnet 10458941. For mainnet change to 31566704 before deploy.
+# Deploy: NETWORK=testnet DEPLOYER_MNEMONIC="..." python deploy.py
+# Keeper: TURSO_URL + TURSO_TOKEN + DEPLOYER_MNEMONIC, runs every 10 min, posts results.
 
 from pyteal import *
 
-USDC_ID = Int(10458941)  # TESTNET USDC. For MAINNET change to Int(31566704)
-MIN_STAKE = Int(300000)      # $0.30
-MAX_STAKE = Int(1000000000)  # $1000
-NO_PICK = Int(255)
-NO_PROPOSAL = Int(255)
+USDC_ID = Int(10458941)  # Testnet. Mainnet: 31566704
+FEE_BPS = Int(500)  # 5%
 
-def pick_from_str(s):
-    return If(s == Bytes("HOME"), Int(0),
-           If(s == Bytes("DRAW"), Int(1),
-           If(s == Bytes("AWAY"), Int(2), Int(99))))
+# Pool status
+ST_OPEN = Int(0)
+ST_SETTLED = Int(1)  # winners can claim
+ST_REFUND = Int(2)   # refund, no fee
+ST_ROLLED = Int(3)   # survival, no survivors, funds stay for next pool
+ST_CLOSED = Int(4)   # rolled pool closed after rollover moved
 
-def is_valid_pick(p):
-    return And(p >= Int(0), p <= Int(2))
+# Pool box: 180 bytes. Key = Itob(pool_id)
+# 0: pool_type 1 | 1: tier 8 | 9: mw1 8 | 17: mw2 8 | 25: status 1 | 26: result1 1 | 27: result2 1
+# 28: total_pool 8 | 36: rollover_in 8 | 44: total_home 8 | 52: total_draw 8 | 60: total_away 8
+# 68..140: combo totals 9 x 8 (survival: pick1*3+pick2) | 140: fee 8 | 148: winners_share 8 | 156: winning_total 8 | 164: entry_count 8 | 172: distinct 8
+POOL_SIZE = Int(180)
+# Entry box: 11 bytes. Key = Concat(Itob(pool_id), Txn.sender())
+# 0: pick1 1 | 1: pick2 1 | 2: claimed 1 | 3: payout 8
+ENTRY_SIZE = Int(11)
 
-def payout_seq(winner_code, creator, joiner, stake, fee_recv, box):
-    # Pays winner or refunds both. Sets status 2 (settled) or 3 (refunded).
-    # winner_code: 0=creator, 1=joiner, 2=refund both
-    total = stake * Int(2)
-    fee = total * Int(5) / Int(100)
-    winner_amount = total - fee
-    return If(winner_code == Int(0),
-        Seq(
-            InnerTxnBuilder.Begin(),
-            InnerTxnBuilder.SetFields({
-                TxnField.type_enum: TxnType.AssetTransfer,
-                TxnField.xfer_asset: USDC_ID,
-                TxnField.asset_receiver: creator,
-                TxnField.asset_amount: winner_amount,
-                TxnField.fee: Int(0),
-            }),
-            InnerTxnBuilder.Submit(),
-            InnerTxnBuilder.Begin(),
-            InnerTxnBuilder.SetFields({
-                TxnField.type_enum: TxnType.AssetTransfer,
-                TxnField.xfer_asset: USDC_ID,
-                TxnField.asset_receiver: fee_recv,
-                TxnField.asset_amount: fee,
-                TxnField.fee: Int(0),
-            }),
-            InnerTxnBuilder.Submit(),
-            BoxReplace(box, Int(88), Itob(Int(2))),
-            Approve(),
-        ),
-        If(winner_code == Int(1),
-            Seq(
-                InnerTxnBuilder.Begin(),
-                InnerTxnBuilder.SetFields({
-                    TxnField.type_enum: TxnType.AssetTransfer,
-                    TxnField.xfer_asset: USDC_ID,
-                    TxnField.asset_receiver: joiner,
-                    TxnField.asset_amount: winner_amount,
-                    TxnField.fee: Int(0),
-                }),
-                InnerTxnBuilder.Submit(),
-                InnerTxnBuilder.Begin(),
-                InnerTxnBuilder.SetFields({
-                    TxnField.type_enum: TxnType.AssetTransfer,
-                    TxnField.xfer_asset: USDC_ID,
-                    TxnField.asset_receiver: fee_recv,
-                    TxnField.asset_amount: fee,
-                    TxnField.fee: Int(0),
-                }),
-                InnerTxnBuilder.Submit(),
-                BoxReplace(box, Int(88), Itob(Int(2))),
-                Approve(),
-            ),
-            Seq(
-                InnerTxnBuilder.Begin(),
-                InnerTxnBuilder.SetFields({
-                    TxnField.type_enum: TxnType.AssetTransfer,
-                    TxnField.xfer_asset: USDC_ID,
-                    TxnField.asset_receiver: creator,
-                    TxnField.asset_amount: stake,
-                    TxnField.fee: Int(0),
-                }),
-                InnerTxnBuilder.Submit(),
-                InnerTxnBuilder.Begin(),
-                InnerTxnBuilder.SetFields({
-                    TxnField.type_enum: TxnType.AssetTransfer,
-                    TxnField.xfer_asset: USDC_ID,
-                    TxnField.asset_receiver: joiner,
-                    TxnField.asset_amount: stake,
-                    TxnField.fee: Int(0),
-                }),
-                InnerTxnBuilder.Submit(),
-                BoxReplace(box, Int(88), Itob(Int(3))),
-                Approve(),
-            ),
-        ),
-    )
+def pool_key(pool_id):
+    return Itob(pool_id)
+
+def entry_key(pool_id):
+    return Concat(Itob(pool_id), Txn.sender())
+
+def get_pool_u64(pool_id, off):
+    return ExtractUint64(App.box_extract(pool_key(pool_id), Int(off), Int(8)), Int(0))
+
+def get_pool_byte(pool_id, off):
+    return Extract(App.box_extract(pool_key(pool_id), Int(off), Int(1)), Int(0), Int(1))
+
+def set_pool_u64(pool_id, off, val):
+    return App.box_replace(pool_key(pool_id), Int(off), Itob(val))
+
+def set_pool_byte(pool_id, off, val):
+    return App.box_replace(pool_key(pool_id), Int(off), val)
 
 def approval():
-    on_create = Seq(
-        App.globalPut(Bytes("bet_count"), Int(0)),
-        App.globalPut(Bytes("admin"), Txn.sender()),
-        App.globalPut(Bytes("fee_receiver"), Txn.sender()),
-        Approve(),
-    )
-    on_optin = Seq(
-        InnerTxnBuilder.Begin(),
-        InnerTxnBuilder.SetFields({
-            TxnField.type_enum: TxnType.AssetTransfer,
-            TxnField.xfer_asset: USDC_ID,
-            TxnField.asset_receiver: Global.current_application_address(),
-            TxnField.asset_amount: Int(0),
-            TxnField.fee: Int(0),
-        }),
-        InnerTxnBuilder.Submit(),
-        Approve(),
-    )
+    # Scratch
+    pool_id = ScratchVar(TealType.uint64)
+    pool_type = ScratchVar(TealType.uint64)
+    tier = ScratchVar(TealType.uint64)
+    mw1 = ScratchVar(TealType.uint64)
+    mw2 = ScratchVar(TealType.uint64)
+    rollover_from = ScratchVar(TealType.uint64)
+    pick1 = ScratchVar(TealType.uint64)
+    pick2 = ScratchVar(TealType.uint64)
+    result1 = ScratchVar(TealType.uint64)
+    result2 = ScratchVar(TealType.uint64)
+    total_pool = ScratchVar(TealType.uint64)
+    rollover_in = ScratchVar(TealType.uint64)
+    winning_total = ScratchVar(TealType.uint64)
+    distinct = ScratchVar(TealType.uint64)
+    fee = ScratchVar(TealType.uint64)
+    winners_share = ScratchVar(TealType.uint64)
+    combo_idx = ScratchVar(TealType.uint64)
+    combo_off = ScratchVar(TealType.uint64)
+    combo_total = ScratchVar(TealType.uint64)
+    payout = ScratchVar(TealType.uint64)
+
+    is_admin = Txn.sender() == App.globalGet(Bytes("admin"))
 
     # ---- CREATE ----
-    create_pick = pick_from_str(Txn.application_args[1])
-    create_stake = Btoi(Txn.application_args[2])
-    create_bet_id = App.globalGet(Bytes("bet_count"))
-    create_box = Itob(create_bet_id)
-    create_value = Concat(
-        Txn.sender(),
-        BytesZero(Int(32)),
-        Itob(create_pick),
-        Itob(NO_PICK),
-        Itob(create_stake),
-        Itob(Int(0)),
-        Itob(NO_PROPOSAL),
-        Itob(NO_PROPOSAL),
-    )
-    create_box_len = BoxLen(create_box)
-    on_create_bet = Seq(
-        create_box_len,
-        Assert(Txn.application_args.length() == Int(3)),
-        Assert(is_valid_pick(create_pick)),
-        Assert(And(create_stake >= MIN_STAKE, create_stake <= MAX_STAKE)),
-        Assert(Global.group_size() == Int(2)),
-        Assert(Gtxn[1].type_enum() == TxnType.AssetTransfer),
-        Assert(Gtxn[1].xfer_asset() == USDC_ID),
-        Assert(Gtxn[1].sender() == Txn.sender()),
-        Assert(Gtxn[1].asset_receiver() == Global.current_application_address()),
-        Assert(Gtxn[1].asset_amount() == create_stake),
-        Assert(Not(create_box_len.hasValue())),
-        Pop(BoxCreate(create_box, Int(112))),
-        BoxPut(create_box, create_value),
-        App.globalPut(Bytes("bet_count"), create_bet_id + Int(1)),
+    on_create = Seq([
+        App.globalPut(Bytes("admin"), Txn.sender()),
+        App.globalPut(Bytes("fee_receiver"), Txn.sender()),
+        App.globalPut(Bytes("fee_bps"), FEE_BPS),
+        App.globalPut(Bytes("pool_count"), Int(0)),
         Approve(),
-    )
+    ])
 
-    # ---- JOIN ----
-    join_bet_id = Btoi(Txn.application_args[1])
-    join_pick = pick_from_str(Txn.application_args[2])
-    join_box = Itob(join_bet_id)
-    join_box_val = BoxGet(join_box)
-    join_creator = Extract(join_box_val.value(), Int(0), Int(32))
-    join_status = Btoi(Extract(join_box_val.value(), Int(88), Int(8)))
-    join_creator_pick = Btoi(Extract(join_box_val.value(), Int(64), Int(8)))
-    join_stake = Btoi(Extract(join_box_val.value(), Int(80), Int(8)))
-    on_join = Seq(
-        join_box_val,
-        Assert(Txn.application_args.length() == Int(3)),
-        Assert(is_valid_pick(join_pick)),
-        Assert(join_box_val.hasValue()),
-        Assert(join_status == Int(0)),
-        Assert(Txn.sender() != join_creator),
-        Assert(join_pick != join_creator_pick),
-        Assert(Global.group_size() == Int(2)),
-        Assert(Gtxn[1].type_enum() == TxnType.AssetTransfer),
-        Assert(Gtxn[1].xfer_asset() == USDC_ID),
-        Assert(Gtxn[1].sender() == Txn.sender()),
-        Assert(Gtxn[1].asset_receiver() == Global.current_application_address()),
-        Assert(Gtxn[1].asset_amount() == join_stake),
-        BoxReplace(join_box, Int(32), Txn.sender()),
-        BoxReplace(join_box, Int(72), Itob(join_pick)),
-        BoxReplace(join_box, Int(88), Itob(Int(1))),
-        Approve(),
-    )
-
-    # ---- PROPOSE - both agree, then payout. No admin needed unless disagree. ----
-    prop_bet_id = Btoi(Txn.application_args[1])
-    prop_code = Btoi(Txn.application_args[2])
-    prop_box = Itob(prop_bet_id)
-    prop_val = BoxGet(prop_box)
-    prop_creator = Extract(prop_val.value(), Int(0), Int(32))
-    prop_joiner = Extract(prop_val.value(), Int(32), Int(32))
-    prop_stake = Btoi(Extract(prop_val.value(), Int(80), Int(8)))
-    prop_status = Btoi(Extract(prop_val.value(), Int(88), Int(8)))
-    prop_prev_winner = Btoi(Extract(prop_val.value(), Int(96), Int(8)))
-    prop_prev_proposer = Btoi(Extract(prop_val.value(), Int(104), Int(8)))
-    prop_fee_recv = App.globalGet(Bytes("fee_receiver"))
-    # 0 = creator called, 1 = joiner called. Caller must be creator or joiner.
-    prop_caller_code = If(Txn.sender() == prop_creator, Int(0), Int(1))
-    # V44 ONE-PRESS: First propose pays Turso winner immediately. No waiting for second.
-    # Presser != winner. Whoever presses triggers payout to Turso winner.
-    # Winner can press alone, loser cannot stall by not pressing.
-    # App always proposes Turso winner, so pressing pays Turso winner, not presser.
-    on_propose = Seq(
-        prop_val,
-        Assert(Txn.application_args.length() == Int(3)),
-        Assert(prop_val.hasValue()),
-        Assert(prop_status == Int(1)),  # ONLY matched. Open -> refund. Admin -> admin_settle.
-        Assert(Or(Txn.sender() == prop_creator, Txn.sender() == prop_joiner)),
-        Assert(Or(Or(prop_code == Int(0), prop_code == Int(1)), prop_code == Int(2))),
-        Assert(Global.group_size() == Int(1)),
-        payout_seq(prop_code, prop_creator, prop_joiner, prop_stake, prop_fee_recv, prop_box),
-    )
-
-    # ---- ADMIN SETTLE - only when matched or disputed. Pays winner. ----
-    admin_bet_id = Btoi(Txn.application_args[1])
-    admin_code = Btoi(Txn.application_args[2])
-    admin_box = Itob(admin_bet_id)
-    admin_val = BoxGet(admin_box)
-    admin_creator = Extract(admin_val.value(), Int(0), Int(32))
-    admin_joiner = Extract(admin_val.value(), Int(32), Int(32))
-    admin_stake = Btoi(Extract(admin_val.value(), Int(80), Int(8)))
-    admin_status = Btoi(Extract(admin_val.value(), Int(88), Int(8)))
-    admin_addr = App.globalGet(Bytes("admin"))
-    admin_fee_recv = App.globalGet(Bytes("fee_receiver"))
-    on_admin_settle = Seq(
-        admin_val,
-        Assert(Txn.application_args.length() == Int(3)),
-        Assert(admin_val.hasValue()),
-        Assert(Txn.sender() == admin_addr),
-        Assert(Or(admin_status == Int(1), admin_status == Int(4))),
-        Assert(Or(Or(admin_code == Int(0), admin_code == Int(1)), admin_code == Int(2))),
-        Assert(Global.group_size() == Int(1)),
-        payout_seq(admin_code, admin_creator, admin_joiner, admin_stake, admin_fee_recv, admin_box),
-    )
-
-    # payout is same as admin_settle - handled in Cond via Or(), no duplicate code
-    # ---- REFUND - OPEN only, creator only, no fee ----
-    refund_bet_id = Btoi(Txn.application_args[1])
-    refund_box = Itob(refund_bet_id)
-    refund_val = BoxGet(refund_box)
-    refund_creator = Extract(refund_val.value(), Int(0), Int(32))
-    refund_stake = Btoi(Extract(refund_val.value(), Int(80), Int(8)))
-    refund_status = Btoi(Extract(refund_val.value(), Int(88), Int(8)))
-    on_refund = Seq(
-        refund_val,
-        Assert(Txn.application_args.length() == Int(2)),
-        Assert(refund_val.hasValue()),
-        Assert(refund_status == Int(0)),
-        Assert(Txn.sender() == refund_creator),
-        Assert(Global.group_size() == Int(1)),
+    # ---- OPTIN USDC (admin) ----
+    on_optin = Seq([
+        Assert(is_admin),
         InnerTxnBuilder.Begin(),
         InnerTxnBuilder.SetFields({
             TxnField.type_enum: TxnType.AssetTransfer,
             TxnField.xfer_asset: USDC_ID,
-            TxnField.asset_receiver: refund_creator,
-            TxnField.asset_amount: refund_stake,
+            TxnField.asset_amount: Int(0),
+            TxnField.asset_receiver: Global.current_application_address(),
             TxnField.fee: Int(0),
         }),
         InnerTxnBuilder.Submit(),
-        BoxReplace(refund_box, Int(88), Itob(Int(3))),
         Approve(),
-    )
+    ])
 
-    on_set_admin = Seq(
-        Assert(Txn.application_args.length() == Int(2)),
-        Assert(Txn.sender() == App.globalGet(Bytes("admin"))),
-        App.globalPut(Bytes("admin"), Txn.application_args[1]),
+    # ---- CREATE POOL (admin) ----
+    # Args: create_pool, pool_type (0 featured, 1 survival), tier (micro), mw1, mw2, rollover_from (0 or prev pool_id)
+    on_create_pool = Seq([
+        Assert(is_admin),
+        pool_type.store(Btoi(Txn.application_args[1])),
+        tier.store(Btoi(Txn.application_args[2])),
+        mw1.store(Btoi(Txn.application_args[3])),
+        mw2.store(Btoi(Txn.application_args[4])),
+        rollover_from.store(Btoi(Txn.application_args[5])),
+        Assert((pool_type.load() == Int(0)) | (pool_type.load() == Int(1))),
+        # Fixed tiers only: 300000 ($0.30), 1000000 ($1), 3000000 ($3)
+        Assert((tier.load() == Int(300000)) | (tier.load() == Int(1000000)) | (tier.load() == Int(3000000))),
+        Assert((mw1.load() > Int(0))),
+        Assert((pool_type.load() == Int(0)) & (mw2.load() == Int(0)) | (pool_type.load() == Int(1)) & (mw2.load() > Int(0))),
+        pool_id.store(App.globalGet(Bytes("pool_count")) + Int(1)),
+        App.globalPut(Bytes("pool_count"), pool_id.load()),
+        Assert(App.box_create(pool_key(pool_id.load()), POOL_SIZE) == Int(1)),
+        # Zero-init: box_create gives zeros, then set fields. Pool type is 1 byte.
+        set_pool_byte(pool_id.load(), 0, Extract(Itob(pool_type.load()), Int(7), Int(1))),
+        set_pool_u64(pool_id.load(), 1, tier.load()),
+        set_pool_u64(pool_id.load(), 9, mw1.load()),
+        set_pool_u64(pool_id.load(), 17, mw2.load()),
+        set_pool_byte(pool_id.load(), 25, Bytes("base16", "00")),  # status OPEN
+        # rollover handling
+        If(rollover_from.load() != Int(0)).Then(Seq([
+            # Prev must be ROLLED
+            Assert(get_pool_byte(rollover_from.load(), 25) == Bytes("base16", "03")),
+            rollover_in.store(get_pool_u64(rollover_from.load(), 28) + get_pool_u64(rollover_from.load(), 36)),
+            set_pool_u64(pool_id.load(), 36, rollover_in.load()),
+            # Close prev pool
+            set_pool_byte(rollover_from.load(), 25, Bytes("base16", "04")),
+            set_pool_u64(rollover_from.load(), 28, Int(0)),
+            set_pool_u64(rollover_from.load(), 36, Int(0)),
+        ])),
         Approve(),
-    )
-    on_set_fee = Seq(
-        Assert(Txn.application_args.length() == Int(2)),
-        Assert(Txn.sender() == App.globalGet(Bytes("admin"))),
-        App.globalPut(Bytes("fee_receiver"), Txn.application_args[1]),
+    ])
+
+    # ---- JOIN ----
+    # Args: join, pool_id, pick1, pick2. Group: [appcall, USDC pay tier -> app]
+    # pick: 1=HOME, 2=DRAW, 3=AWAY. For featured pick2 ignored (0). For survival both required.
+    on_join = Seq([
+        pool_id.store(Btoi(Txn.application_args[1])),
+        pick1.store(Btoi(Txn.application_args[2])),
+        pick2.store(Btoi(Txn.application_args[3])),
+        Assert(Global.group_size() == Int(2)),
+        Assert(Gtxn[1].type_enum() == TxnType.AssetTransfer),
+        Assert(Gtxn[1].xfer_asset() == USDC_ID),
+        Assert(Gtxn[1].asset_receiver() == Global.current_application_address()),
+        # Pool exists + open
+        Assert(App.box_length(pool_key(pool_id.load())) == POOL_SIZE),
+        Assert(get_pool_byte(pool_id.load(), 25) == Bytes("base16", "00")),
+        tier.store(get_pool_u64(pool_id.load(), 1)),
+        Assert(Gtxn[1].asset_amount() == tier.load()),
+        Assert((pick1.load() >= Int(1)) & (pick1.load() <= Int(3))),
+        # Featured: pick2 must be 0. Survival: pick2 1..3
+        If(get_pool_byte(pool_id.load(), 0) == Bytes("base16", "00")).Then(Assert(pick2.load() == Int(0))).Else(Assert((pick2.load() >= Int(1)) & (pick2.load() <= Int(3)))),
+        # One entry per wallet per pool
+        Assert(App.box_length(entry_key(pool_id.load())) == Int(0)),
+        Assert(App.box_create(entry_key(pool_id.load()), ENTRY_SIZE) == Int(1)),
+        App.box_replace(entry_key(pool_id.load()), Int(0), Extract(Itob(pick1.load()), Int(7), Int(1))),
+        App.box_replace(entry_key(pool_id.load()), Int(1), Extract(Itob(pick2.load()), Int(7), Int(1))),
+        App.box_replace(entry_key(pool_id.load()), Int(2), Bytes("base16", "00")),  # claimed=0
+        # Update pool totals
+        total_pool.store(get_pool_u64(pool_id.load(), 28) + tier.load()),
+        set_pool_u64(pool_id.load(), 28, total_pool.load()),
+        set_pool_u64(pool_id.load(), 164, get_pool_u64(pool_id.load(), 164) + Int(1)),
+        # Featured totals
+        If(get_pool_byte(pool_id.load(), 0) == Bytes("base16", "00")).Then(Seq([
+            If(pick1.load() == Int(1)).Then(Seq([
+                If(get_pool_u64(pool_id.load(), 44) == Int(0)).Then(set_pool_u64(pool_id.load(), 172, get_pool_u64(pool_id.load(), 172) + Int(1))),
+                set_pool_u64(pool_id.load(), 44, get_pool_u64(pool_id.load(), 44) + tier.load()),
+            ])),
+            If(pick1.load() == Int(2)).Then(Seq([
+                If(get_pool_u64(pool_id.load(), 52) == Int(0)).Then(set_pool_u64(pool_id.load(), 172, get_pool_u64(pool_id.load(), 172) + Int(1))),
+                set_pool_u64(pool_id.load(), 52, get_pool_u64(pool_id.load(), 52) + tier.load()),
+            ])),
+            If(pick1.load() == Int(3)).Then(Seq([
+                If(get_pool_u64(pool_id.load(), 60) == Int(0)).Then(set_pool_u64(pool_id.load(), 172, get_pool_u64(pool_id.load(), 172) + Int(1))),
+                set_pool_u64(pool_id.load(), 60, get_pool_u64(pool_id.load(), 60) + tier.load()),
+            ])),
+        ])).Else(Seq([
+            # Survival combo idx = (pick1-1)*3 + (pick2-1)  0..8, offset 68 + idx*8
+            combo_idx.store((pick1.load() - Int(1)) * Int(3) + (pick2.load() - Int(1))),
+            combo_off.store(Int(68) + combo_idx.load() * Int(8)),
+            combo_total.store(get_pool_u64(pool_id.load(), 68) + Int(0)),  # placeholder, replaced below via box_extract at combo_off
+            # Read combo total at dynamic offset: use box_extract with combo_off
+            combo_total.store(ExtractUint64(App.box_extract(pool_key(pool_id.load()), combo_off.load(), Int(8)), Int(0))),
+            If(combo_total.load() == Int(0)).Then(set_pool_u64(pool_id.load(), 172, get_pool_u64(pool_id.load(), 172) + Int(1))),
+            App.box_replace(pool_key(pool_id.load()), combo_off.load(), Itob(combo_total.load() + tier.load())),
+        ])),
         Approve(),
-    )
+    ])
+
+    # ---- POST RESULT = AUTOMATIC SETTLE (admin / keeper only) ----
+    # Args: post_result, pool_id, result1, result2. Keeper calls this as soon as simulation result is in Turso.
+    # No user press. No settle button. This one call settles.
+    on_post_result = Seq([
+        Assert(is_admin),
+        pool_id.store(Btoi(Txn.application_args[1])),
+        result1.store(Btoi(Txn.application_args[2])),
+        result2.store(Btoi(Txn.application_args[3])),
+        Assert(App.box_length(pool_key(pool_id.load())) == POOL_SIZE),
+        Assert(get_pool_byte(pool_id.load(), 25) == Bytes("base16", "00")),
+        Assert((result1.load() >= Int(1)) & (result1.load() <= Int(3))),
+        If(get_pool_byte(pool_id.load(), 0) == Bytes("base16", "00")).Then(Assert(result2.load() == Int(0))).Else(Assert((result2.load() >= Int(1)) & (result2.load() <= Int(3)))),
+        set_pool_byte(pool_id.load(), 26, Extract(Itob(result1.load()), Int(7), Int(1))),
+        set_pool_byte(pool_id.load(), 27, Extract(Itob(result2.load()), Int(7), Int(1))),
+        total_pool.store(get_pool_u64(pool_id.load(), 28)),
+        rollover_in.store(get_pool_u64(pool_id.load(), 36)),
+        distinct.store(get_pool_u64(pool_id.load(), 172)),
+        # Winning total
+        If(get_pool_byte(pool_id.load(), 0) == Bytes("base16", "00")).Then(Seq([
+            If(result1.load() == Int(1)).Then(winning_total.store(get_pool_u64(pool_id.load(), 44))),
+            If(result1.load() == Int(2)).Then(winning_total.store(get_pool_u64(pool_id.load(), 52))),
+            If(result1.load() == Int(3)).Then(winning_total.store(get_pool_u64(pool_id.load(), 60))),
+        ])).Else(Seq([
+            combo_idx.store((result1.load() - Int(1)) * Int(3) + (result2.load() - Int(1))),
+            combo_off.store(Int(68) + combo_idx.load() * Int(8)),
+            winning_total.store(ExtractUint64(App.box_extract(pool_key(pool_id.load()), combo_off.load(), Int(8)), Int(0))),
+        ])),
+        set_pool_u64(pool_id.load(), 156, winning_total.load()),
+        # Decide: refund / rolled / settled
+        If(distinct.load() < Int(2)).Then(Seq([
+            # <2 outcomes -> refund, no fee
+            set_pool_byte(pool_id.load(), 25, Bytes("base16", "02")),
+            set_pool_u64(pool_id.load(), 140, Int(0)),
+            set_pool_u64(pool_id.load(), 148, Int(0)),
+        ])).ElseIf(winning_total.load() == Int(0)).Then(Seq([
+            # No winners
+            If(get_pool_byte(pool_id.load(), 0) == Bytes("base16", "01")).Then(Seq([
+                # Survival: rollover, no fee, funds stay
+                set_pool_byte(pool_id.load(), 25, Bytes("base16", "03")),
+                set_pool_u64(pool_id.load(), 140, Int(0)),
+                set_pool_u64(pool_id.load(), 148, Int(0)),
+            ])).Else(Seq([
+                # Featured: refund, no fee
+                set_pool_byte(pool_id.load(), 25, Bytes("base16", "02")),
+                set_pool_u64(pool_id.load(), 140, Int(0)),
+                set_pool_u64(pool_id.load(), 148, Int(0)),
+            ])),
+        ])).ElseIf(winning_total.load() == total_pool.load()).Then(Seq([
+            # Everyone picked winner -> no loser -> refund, no fee (winners would lose fee otherwise)
+            set_pool_byte(pool_id.load(), 25, Bytes("base16", "02")),
+            set_pool_u64(pool_id.load(), 140, Int(0)),
+            set_pool_u64(pool_id.load(), 148, Int(0)),
+        ])).Else(Seq([
+            # Normal: fee 5% on (total + rollover), winners share rest
+            fee.store((total_pool.load() + rollover_in.load()) * App.globalGet(Bytes("fee_bps")) / Int(10000)),
+            winners_share.store(total_pool.load() + rollover_in.load() - fee.load()),
+            set_pool_u64(pool_id.load(), 140, fee.load()),
+            set_pool_u64(pool_id.load(), 148, winners_share.load()),
+            set_pool_byte(pool_id.load(), 25, Bytes("base16", "01")),
+        ])),
+        Approve(),
+    ])
+
+    # ---- CLAIM (winner) ----
+    # (implemented as on_claim2 below)
+    # To keep this file compile-safe, claim uses a simpler path: re-read picks as uint64 via zero-padded 8 bytes.
+    on_claim2 = Seq([
+        pool_id.store(Btoi(Txn.application_args[1])),
+        Assert(App.box_length(pool_key(pool_id.load())) == POOL_SIZE),
+        Assert(get_pool_byte(pool_id.load(), 25) == Bytes("base16", "01")),
+        Assert(App.box_length(entry_key(pool_id.load())) == ENTRY_SIZE),
+        Assert(App.box_extract(entry_key(pool_id.load()), Int(2), Int(1)) == Bytes("base16", "00")),
+        # Picks: 1-byte -> uint64 by padding: Concat(7 zero bytes + byte)
+        pick1.store(ExtractUint64(Concat(Bytes("base16", "00000000000000"), App.box_extract(entry_key(pool_id.load()), Int(0), Int(1))), Int(0))),
+        pick2.store(ExtractUint64(Concat(Bytes("base16", "00000000000000"), App.box_extract(entry_key(pool_id.load()), Int(1), Int(1))), Int(0))),
+        result1.store(ExtractUint64(Concat(Bytes("base16", "00000000000000"), App.box_extract(pool_key(pool_id.load()), Int(26), Int(1))), Int(0))),
+        result2.store(ExtractUint64(Concat(Bytes("base16", "00000000000000"), App.box_extract(pool_key(pool_id.load()), Int(27), Int(1))), Int(0))),
+        Assert(pick1.load() == result1.load()),
+        If(get_pool_byte(pool_id.load(), 0) == Bytes("base16", "01")).Then(Assert(pick2.load() == result2.load())),
+        tier.store(get_pool_u64(pool_id.load(), 1)),
+        winners_share.store(get_pool_u64(pool_id.load(), 148)),
+        winning_total.store(get_pool_u64(pool_id.load(), 156)),
+        Assert(winning_total.load() > Int(0)),
+        payout.store(tier.load() * winners_share.load() / winning_total.load()),
+        Assert(payout.load() > Int(0)),
+        # Mark claimed first
+        App.box_replace(entry_key(pool_id.load()), Int(2), Bytes("base16", "01")),
+        App.box_replace(entry_key(pool_id.load()), Int(3), Itob(payout.load())),
+        # Pay winner
+        InnerTxnBuilder.Begin(),
+        InnerTxnBuilder.SetFields({
+            TxnField.type_enum: TxnType.AssetTransfer,
+            TxnField.xfer_asset: USDC_ID,
+            TxnField.asset_amount: payout.load(),
+            TxnField.asset_receiver: Txn.sender(),
+            TxnField.fee: Int(0),
+        }),
+        InnerTxnBuilder.Submit(),
+        Approve(),
+    ])
+
+    # ---- REFUND ----
+    on_refund = Seq([
+        pool_id.store(Btoi(Txn.application_args[1])),
+        Assert(App.box_length(pool_key(pool_id.load())) == POOL_SIZE),
+        Assert(get_pool_byte(pool_id.load(), 25) == Bytes("base16", "02")),
+        Assert(App.box_length(entry_key(pool_id.load())) == ENTRY_SIZE),
+        Assert(App.box_extract(entry_key(pool_id.load()), Int(2), Int(1)) == Bytes("base16", "00")),
+        tier.store(get_pool_u64(pool_id.load(), 1)),
+        App.box_replace(entry_key(pool_id.load()), Int(2), Bytes("base16", "01")),
+        App.box_replace(entry_key(pool_id.load()), Int(3), Itob(tier.load())),
+        InnerTxnBuilder.Begin(),
+        InnerTxnBuilder.SetFields({
+            TxnField.type_enum: TxnType.AssetTransfer,
+            TxnField.xfer_asset: USDC_ID,
+            TxnField.asset_amount: tier.load(),
+            TxnField.asset_receiver: Txn.sender(),
+            TxnField.fee: Int(0),
+        }),
+        InnerTxnBuilder.Submit(),
+        Approve(),
+    ])
+
+    # ---- CANCEL (admin, only if still open, e.g. match cancelled) ----
+    on_cancel = Seq([
+        Assert(is_admin),
+        pool_id.store(Btoi(Txn.application_args[1])),
+        Assert(App.box_length(pool_key(pool_id.load())) == POOL_SIZE),
+        Assert(get_pool_byte(pool_id.load(), 25) == Bytes("base16", "00")),
+        set_pool_byte(pool_id.load(), 25, Bytes("base16", "02")),
+        set_pool_u64(pool_id.load(), 140, Int(0)),
+        set_pool_u64(pool_id.load(), 148, Int(0)),
+        Approve(),
+    ])
 
     method = Txn.application_args[0]
-    program = Cond(
+    return Cond(
         [Txn.application_id() == Int(0), on_create],
-        [Txn.on_completion() == OnComplete.OptIn, Approve()],
-        [Txn.on_completion() == OnComplete.CloseOut, Approve()],
-        [Txn.on_completion() == OnComplete.UpdateApplication, Reject()],
         [Txn.on_completion() == OnComplete.DeleteApplication, Reject()],
-        [Txn.on_completion() == OnComplete.ClearState, Approve()],
+        [Txn.on_completion() == OnComplete.UpdateApplication, Reject()],
+        [Txn.on_completion() == OnComplete.CloseOut, Approve()],
+        [Txn.on_completion() == OnComplete.OptIn, Approve()],
         [method == Bytes("optin"), on_optin],
-        [method == Bytes("create"), on_create_bet],
+        [method == Bytes("create_pool"), on_create_pool],
         [method == Bytes("join"), on_join],
-        [method == Bytes("propose"), on_propose],
-        [Or(method == Bytes("admin_settle"), method == Bytes("payout")), on_admin_settle],
+        [method == Bytes("post_result"), on_post_result],
+        [method == Bytes("claim"), on_claim2],
         [method == Bytes("refund"), on_refund],
-        [method == Bytes("set_admin"), on_set_admin],
-        [method == Bytes("set_fee"), on_set_fee],
+        [method == Bytes("cancel_pool"), on_cancel],
     )
-    return program
 
 def clear():
     return Approve()
-
-if __name__ == "__main__":
-    import sys
-    print(compileTeal(approval(), mode=Mode.Application, version=8))
-    print("---CLEAR---", file=sys.stderr)
-    print(compileTeal(clear(), mode=Mode.Application, version=8), file=sys.stderr)
