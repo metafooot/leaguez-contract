@@ -1,4 +1,4 @@
-name: Keeper V50 - Automatic Settle
+name: Keeper - Automatic Create + Settle
 on:
   schedule:
     - cron: '*/10 * * * *'
