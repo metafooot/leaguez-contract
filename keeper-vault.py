@@ -1,0 +1,389 @@
+# Keeper VAULT - Way 2 - Pays vault winners. Replaces keeper-V50 for vault pools.
+# Old keeper-V50 only knows old pools: it calls create_pool / post_result on the OLD pool app.
+# It NEVER reads my_pool_joins and NEVER calls vault Pay, which is why Owls won but
+# nobody got paid. This keeper does the vault job:
+#   1) SYNC JOINS - Turso my_pool_joins + chain Indexer -> keeper's own vault_joins table.
+#      Why both? my_pool_joins has PRIMARY KEY pool_id, so a 2nd joiner to the same
+#      (type,tier,season,MW) OVERWRITES the 1st in Turso. Chain Join app-calls are the
+#      true per-wallet list. Keeper merges both, deduped by chain txid.
+#   2) RESULT - Recompute featured match + result from Turso `matches` scores, with the
+#      EXACT same algorithm as the app (featuredForMWV50): smallest points gap before MW,
+#      tie smallest form gap (last-5 wins), tie highest combined points. Never regenerates
+#      scores - only uses scores the app already saved in Turso.
+#   3) PAY - For each finished (season,type,tier,mw1,mw2) group: pot = sum of tiers in
+#      group, winners split pot minus 5% fee. Keeper calls vault Pay once per winner.
+#      Idempotent: paid flag + vault_payouts + vault_settled, checked before every Pay.
+#      Losers and no-winner groups are marked settled (no Pay) so they are never retried.
+#
+# Tables keeper creates (idempotent, safe to re-run):
+#   vault_joins   (txid PRIMARY KEY, wallet, pool_type, tier, season, mw1, mw2, pick1, pick2,
+#                  joined_at, paid, settled, paid_amount, paid_tx)
+#   vault_payouts (wallet, pool_key UNIQUE, amount, reason, txid, paid_at)
+#   vault_settled (pool_key PRIMARY KEY, season, pool_type, tier, mw1, mw2, result1, result2,
+#                  total_pot, winners, paid_at)
+# pool_key = "season-pool_type-tier-mw1-mw2" - the app reads vault_payouts / vault_settled
+# with the same key to flip My Bets cards from OPEN to WON / LOST.
+#
+# Env: DEPLOYER_MNEMONIC (25 words, vault admin), NETWORK=testnet, VAULT_APP_ID,
+#      TURSO_URL, TURSO_TOKEN. Optional: DRY_RUN=1 (log only, send no txns, write no paid flags).
+# Run: GitHub Actions every 10 min (keeper-vault.yml) + manual Run workflow.
+# Vault: testnet app 781757663, address HC7R7CD3KQX6OY6P3V3QZYL37M7O7XIY7QOK373SEK2WO3BFG53RC7QBQE
+# USDC: testnet 10458941, mainnet 31566704.
+import os, json, urllib.request, urllib.error, base64, re, time
+from collections import defaultdict
+
+# ---------- config ----------
+NETWORK = os.environ.get("NETWORK", "testnet").lower()
+VAULT_APP_ID = int(os.environ.get("VAULT_APP_ID") or ("781757663" if NETWORK == "testnet" else "0"))
+USDC_ID = 10458941 if NETWORK == "testnet" else 31566704
+ALGOD_URL = "https://testnet-api.algonode.cloud" if NETWORK == "testnet" else "https://mainnet-api.algonode.cloud"
+INDEXER_URL = "https://testnet-idx.algonode.cloud" if NETWORK == "testnet" else "https://mainnet-idx.algonode.cloud"
+DRY_RUN = os.environ.get("DRY_RUN", "0") == "1"
+FEE_BPS = 500  # 5% stays in vault. Winners split 95%.
+
+VIRTUAL_TEAMS = ["Lions","Tigers","Eagles","Sharks","Wolves","Bears","Falcons","Panthers",
+                 "Hawks","Cobras","Rhinos","Leopards","Vipers","Stallions","Jaguars",
+                 "Cheetahs","Bulls","Foxes","Owls","Dragons"]
+
+# ---------- turso ----------
+def turso_query(sql, args=None):
+    url = os.environ["TURSO_URL"].rstrip("/") + "/v2/pipeline"
+    token = os.environ["TURSO_TOKEN"]
+    body = json.dumps({"requests": [{"type": "execute", "stmt": {"sql": sql, "args": args or []}}, {"type": "close"}]}).encode()
+    req = urllib.request.Request(url, data=body, headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read())
+
+def rows_of(res):
+    try:
+        return res.get("results", [])[0].get("response", {}).get("result", {}).get("rows", [])
+    except Exception:
+        return []
+
+def v(x):
+    return x.get("value") if isinstance(x, dict) else x
+
+def iarg(n): return {"type": "integer", "value": str(int(n))}
+def targ(s): return {"type": "text", "value": "" if s is None else str(s)}
+
+def turso_rows(sql, args=None):
+    return rows_of(turso_query(sql, args))
+
+def ensure_tables():
+    turso_query("CREATE TABLE IF NOT EXISTS vault_joins (txid TEXT PRIMARY KEY, wallet TEXT, pool_type INTEGER, tier INTEGER, season INTEGER, mw1 INTEGER, mw2 INTEGER, pick1 INTEGER, pick2 INTEGER, joined_at INTEGER, paid INTEGER DEFAULT 0, settled INTEGER DEFAULT 0, paid_amount INTEGER DEFAULT 0, paid_tx TEXT DEFAULT '')")
+    turso_query("CREATE TABLE IF NOT EXISTS vault_payouts (id INTEGER PRIMARY KEY AUTOINCREMENT, wallet TEXT, pool_key TEXT, amount INTEGER, reason TEXT, txid TEXT, paid_at INTEGER)")
+    # UNIQUE guard against double-pay if keeper crashes between Pay and flag update.
+    try: turso_query("CREATE UNIQUE INDEX IF NOT EXISTS vault_payouts_wallet_key ON vault_payouts (wallet, pool_key)")
+    except Exception: pass
+    turso_query("CREATE TABLE IF NOT EXISTS vault_settled (pool_key TEXT PRIMARY KEY, season INTEGER, pool_type INTEGER, tier INTEGER, mw1 INTEGER, mw2 INTEGER, result1 INTEGER, result2 INTEGER, total_pot INTEGER, winners INTEGER, paid_at INTEGER)")
+    # Paid/settled flags for vault_joins if table was created by an older run without them.
+    for col, ddl in [("settled", "ALTER TABLE vault_joins ADD COLUMN settled INTEGER DEFAULT 0"),
+                     ("paid_amount", "ALTER TABLE vault_joins ADD COLUMN paid_amount INTEGER DEFAULT 0"),
+                     ("paid_tx", "ALTER TABLE vault_joins ADD COLUMN paid_tx TEXT DEFAULT ''")]:
+        try: turso_query(ddl)
+        except Exception: pass
+
+# ---------- id parsing / featured / result (mirrors app) ----------
+def season_from_id(mid):
+    try:
+        m = re.match(r"S(\d+)-MW(\d+)-", mid or "")
+        return int(m.group(1)) if m else 0
+    except Exception: return 0
+
+def week_from_id(mid):
+    try:
+        m = re.match(r"S(\d+)-MW(\d+)-", mid or "")
+        return int(m.group(2)) if m else 0
+    except Exception: return 0
+
+def parse_score(hs, aws):
+    try: return int(hs), int(aws)
+    except Exception: return None
+
+def result_for_team(m, team):
+    # m = dict with homeTeam, awayTeam, homeScore, awayScore. Returns 2=W, 1=D, 0=L, -1=no score.
+    sc = parse_score(m["homeScore"], m["awayScore"])
+    if sc is None: return -1
+    hg, ag = sc
+    if team == m["homeTeam"]:
+        return 2 if hg > ag else (1 if hg == ag else 0)
+    if team == m["awayTeam"]:
+        return 2 if ag > hg else (1 if ag == hg else 0)
+    return -1
+
+def table_before_mw(matches, season, before_week):
+    tbl = {tm: [0,0,0,0,0,0,0,0] for tm in VIRTUAL_TEAMS}  # P,W,D,L,GF,GA,GD,Pts
+    for m in matches:
+        if season_from_id(m["id"]) != season: continue
+        if week_from_id(m["id"]) >= before_week: continue
+        if m["status"] not in ("FINISHED", "SETTLED"): continue
+        sc = parse_score(m["homeScore"], m["awayScore"])
+        if sc is None: continue
+        hg, ag = sc
+        h, a = tbl.get(m["homeTeam"]), tbl.get(m["awayTeam"])
+        if h is None or a is None: continue
+        h[0] += 1; a[0] += 1; h[4] += hg; h[5] += ag; a[4] += ag; a[5] += hg
+        if hg > ag: h[1] += 1; a[3] += 1; h[7] += 3
+        elif hg < ag: a[1] += 1; h[3] += 1; a[7] += 3
+        else: h[2] += 1; a[2] += 1; h[7] += 1; a[7] += 1
+        h[6] = h[4] - h[5]; a[6] = a[4] - a[5]
+    return tbl
+
+def wins_last5(matches, team, season, before_week):
+    lst = [m for m in matches
+           if season_from_id(m["id"]) == season and week_from_id(m["id"]) < before_week
+           and m["status"] in ("FINISHED", "SETTLED") and result_for_team(m, team) != -1]
+    lst.sort(key=lambda m: (week_from_id(m["id"]), m["id"]))
+    return sum(1 for m in lst[-5:] if result_for_team(m, team) == 2)
+
+def featured_for_mw(matches, season, mw):
+    tbl = table_before_mw(matches, season, mw)
+    best = None; best_key = None
+    for m in matches:
+        if season_from_id(m["id"]) != season: continue
+        if week_from_id(m["id"]) != mw: continue
+        h, a = tbl.get(m["homeTeam"]), tbl.get(m["awayTeam"])
+        if h is None or a is None: continue
+        pts_diff = abs(h[7] - a[7])
+        form_diff = abs(wins_last5(matches, m["homeTeam"], season, mw) - wins_last5(matches, m["awayTeam"], season, mw))
+        combined = h[7] + a[7]
+        # App: smallest pts gap, then smallest form gap, then highest combined.
+        # Final tie-break (home, away) makes it deterministic regardless of Turso row order.
+        key = (pts_diff, form_diff, -combined, m["homeTeam"], m["awayTeam"])
+        if best_key is None or key < best_key:
+            best_key = key; best = m
+    return best
+
+def fixture_result(matches, season, mw, home, away):
+    for m in matches:
+        if season_from_id(m["id"]) != season: continue
+        if week_from_id(m["id"]) != mw: continue
+        if m["homeTeam"] != home or m["awayTeam"] != away: continue
+        sc = parse_score(m["homeScore"], m["awayScore"])
+        if sc is None: return 0  # no score yet = not finished
+        return 1 if sc[0] > sc[1] else (3 if sc[0] < sc[1] else 2)
+    return 0  # fixture not found = not finished
+
+# ---------- sync joins ----------
+def sync_from_turso():
+    # my_pool_joins: one row per pool_id PER WALLET in theory, but PRIMARY KEY pool_id means
+    # a 2nd joiner overwrites the 1st. Keeper still reads it - it carries season + pick.
+    try:
+        rows = turso_rows("SELECT pool_id, pool_type, tier, season, mw1, mw2, pick1, pick2, joined_at, wallet FROM my_pool_joins")
+    except Exception as e:
+        print("my_pool_joins read failed:", e); return 0
+    n = 0
+    for r in rows:
+        try:
+            pool_id, ptype, tier, season, mw1, mw2, pick1, pick2, joined_at, wallet = (
+                int(v(r[0])), int(v(r[1])), int(v(r[2])), int(v(r[3])), int(v(r[4])),
+                int(v(r[5])), int(v(r[6])), int(v(r[7])), int(v(r[8]) or 0), str(v(r[9]) or ""))
+            if not wallet or pool_id < 900000000: continue  # only vault synthetic ids (>=900M)
+            if not (1 <= pick1 <= 3): continue
+            txid = f"turso-{pool_id}-{wallet}"
+            turso_query(
+                "INSERT OR IGNORE INTO vault_joins (txid, wallet, pool_type, tier, season, mw1, mw2, pick1, pick2, joined_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [targ(txid), targ(wallet), iarg(ptype), iarg(tier), iarg(season), iarg(mw1), iarg(mw2), iarg(pick1), iarg(pick2), iarg(joined_at)])
+            n += 1
+        except Exception as e:
+            print("  turso join row skipped:", e)
+    print(f"Synced {n} vault joins from Turso my_pool_joins")
+    return n
+
+def season_for_wallet_mw(wallet, mw1, ptype):
+    # Season for a chain join: prefer Turso row for same wallet+MW+type, else vault_joins, else max season in matches.
+    try:
+        rows = turso_rows("SELECT season FROM my_pool_joins WHERE wallet=? AND mw1=? AND pool_type=? LIMIT 1",
+                          [targ(wallet), iarg(mw1), iarg(ptype)])
+        if rows and v(rows[0][0]) is not None: return int(v(rows[0][0]))
+    except Exception: pass
+    try:
+        rows = turso_rows("SELECT season FROM vault_joins WHERE wallet=? AND mw1=? AND pool_type=? LIMIT 1",
+                          [targ(wallet), iarg(mw1), iarg(ptype)])
+        if rows and v(rows[0][0]) is not None: return int(v(rows[0][0]))
+    except Exception: pass
+    try:
+        rows = turso_rows("SELECT id FROM matches")
+        seasons = {season_from_id(str(v(r[0]) or "")) for r in rows}
+        seasons.discard(0)
+        return max(seasons) if seasons else 0
+    except Exception: return 0
+
+def sync_from_indexer():
+    # Chain is truth for WHO joined. Indexer: all Join app-calls to the vault app.
+    # App-call args (see Pool.joinVault): ["join", pool_type, tier, mw1, mw2, pick1, pick2], ints 8-byte big-endian.
+    n = 0; next_token = None
+    for _page in range(20):  # 20 x 1000 = 20k joins max per run, plenty
+        url = f"{INDEXER_URL}/v2/transactions?application-id={VAULT_APP_ID}&tx-type=appl&limit=1000"
+        if next_token: url += f"&next={next_token}"
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url), timeout=30) as resp:
+                data = json.loads(resp.read())
+        except Exception as e:
+            print("Indexer read failed:", e); break
+        for tx in data.get("transactions", []):
+            try:
+                app_txn = tx.get("application-transaction") or {}
+                raw_args = app_txn.get("application-args") or []
+                if not raw_args: continue
+                args = [base64.b64decode(a) for a in raw_args]
+                if not args or args[0] != b"join": continue
+                if len(args) < 7: continue
+                def be(b): return int.from_bytes(b, "big")
+                ptype, tier, mw1, mw2, pick1, pick2 = be(args[1]), be(args[2]), be(args[3]), be(args[4]), be(args[5]), be(args[6])
+                wallet = tx.get("sender", "")
+                if not wallet or tier not in (300000, 1000000, 3000000): continue
+                if ptype not in (0, 1) or not (1 <= pick1 <= 3): continue
+                if ptype == 1 and not (1 <= pick2 <= 3): continue
+                season = season_for_wallet_mw(wallet, mw1, ptype)
+                if season <= 0: continue
+                turso_query(
+                    "INSERT OR IGNORE INTO vault_joins (txid, wallet, pool_type, tier, season, mw1, mw2, pick1, pick2, joined_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [targ(tx.get("id", "")), targ(wallet), iarg(ptype), iarg(tier), iarg(season), iarg(mw1), iarg(mw2), iarg(pick1), iarg(pick2), iarg(int(tx.get("round-time", 0) or 0))])
+                n += 1
+            except Exception as e:
+                print("  indexer txn skipped:", e)
+        next_token = data.get("next-token")
+        if not next_token: break
+    print(f"Synced {n} vault joins from chain Indexer")
+    return n
+
+# ---------- pay ----------
+def main():
+    if not os.environ.get("DEPLOYER_MNEMONIC") or len(os.environ["DEPLOYER_MNEMONIC"].split()) != 25:
+        print("ERROR: DEPLOYER_MNEMONIC must be 25 words"); return
+    if not os.environ.get("TURSO_URL") or not os.environ.get("TURSO_TOKEN"):
+        print("ERROR: TURSO_URL / TURSO_TOKEN missing"); return
+    if VAULT_APP_ID == 0:
+        print("ERROR: VAULT_APP_ID missing (set secret VAULT_APP_ID, e.g. 781757663 testnet)"); return
+    print(f"Keeper-vault: network={NETWORK} vault_app={VAULT_APP_ID} dry_run={DRY_RUN}")
+
+    from algosdk import account, mnemonic, encoding
+    from algosdk.v2client import algod
+    from algosdk.transaction import ApplicationCallTxn, wait_for_confirmation
+
+    ensure_tables()
+    sync_from_turso()
+    sync_from_indexer()
+
+    # Matches (source of results) - only saved scores count.
+    try:
+        mrows = turso_rows("SELECT id, homeTeam, awayTeam, homeScore, awayScore, status FROM matches LIMIT 20000")
+    except Exception as e:
+        print("matches read failed:", e); return
+    matches = []
+    for r in mrows:
+        matches.append({"id": str(v(r[0]) or ""), "homeTeam": str(v(r[1]) or ""), "awayTeam": str(v(r[2]) or ""),
+                        "homeScore": str(v(r[3]) or ""), "awayScore": str(v(r[4]) or ""),
+                        "status": str(v(r[5]) or "")})
+    print(f"Loaded {len(matches)} matches from Turso")
+
+    # Unsettled joins, grouped by (season, pool_type, tier, mw1, mw2) = one pot.
+    try:
+        jrows = turso_rows("SELECT txid, wallet, pool_type, tier, season, mw1, mw2, pick1, pick2 FROM vault_joins WHERE settled=0")
+    except Exception as e:
+        print("vault_joins read failed:", e); return
+    groups = defaultdict(list)
+    for r in jrows:
+        j = {"txid": str(v(r[0]) or ""), "wallet": str(v(r[1]) or ""), "pool_type": int(v(r[2])),
+             "tier": int(v(r[3])), "season": int(v(r[4])), "mw1": int(v(r[5])), "mw2": int(v(r[6])),
+             "pick1": int(v(r[7])), "pick2": int(v(r[8]))}
+        if not j["wallet"]: continue
+        groups[(j["season"], j["pool_type"], j["tier"], j["mw1"], j["mw2"])].append(j)
+    if not groups:
+        print("Keeper-vault: nothing unsettled."); return
+
+    m = " ".join(os.environ["DEPLOYER_MNEMONIC"].split())
+    sk = mnemonic.to_private_key(m); addr = account.address_from_private_key(sk)
+    client = algod.AlgodClient("", ALGOD_URL)
+    # Vault app address = sha512_256("appID" || app_id)
+    from algosdk import logic as _logic
+    vault_addr = _logic.address(VAULT_APP_ID)
+    print(f"Vault address: {vault_addr}  Admin: {addr}")
+
+    def vault_usdc_balance():
+        try:
+            info = client.account_info(vault_addr)
+            for a in info.get("assets", []):
+                if a.get("asset-id") == USDC_ID: return int(a.get("amount", 0))
+        except Exception as e:
+            print("  vault balance read failed:", e)
+        return 0
+
+    for (season, ptype, tier, mw1, mw2), joins in sorted(groups.items()):
+        pool_key = f"{season}-{ptype}-{tier}-{mw1}-{mw2}"
+        label = f"S{season} MW{mw1}" + (f"+MW{mw2}" if ptype == 1 else "") + f" {'FEATURED' if ptype == 0 else 'SURVIVAL'} ${tier/1000000:.2f}"
+        # --- result ---
+        feat1 = featured_for_mw(matches, season, mw1)
+        if feat1 is None:
+            print(f"SKIP {label}: no featured fixture for MW{mw1} yet"); continue
+        r1 = fixture_result(matches, season, mw1, feat1["homeTeam"], feat1["awayTeam"])
+        if r1 == 0:
+            print(f"SKIP {label}: MW{mw1} featured {feat1['homeTeam']} vs {feat1['awayTeam']} has no score yet"); continue
+        r2 = 0
+        if ptype == 1:
+            feat2 = featured_for_mw(matches, season, mw2)
+            if feat2 is None:
+                print(f"SKIP {label}: no featured fixture for MW{mw2} yet"); continue
+            r2 = fixture_result(matches, season, mw2, feat2["homeTeam"], feat2["awayTeam"])
+            if r2 == 0:
+                print(f"SKIP {label}: MW{mw2} featured {feat2['homeTeam']} vs {feat2['awayTeam']} has no score yet"); continue
+        total_pot = sum(j["tier"] for j in joins)
+        winners = [j for j in joins if j["pick1"] == r1 and (ptype == 0 or j["pick2"] == r2)]
+        print(f"SETTLE {label}: pot ${total_pot/1000000:.2f} ({len(joins)} entries) result {r1}/{r2} winners {len(winners)}")
+        if DRY_RUN:
+            print(f"  [DRY RUN] would pay {len(winners)} winner(s), settle group, no txns sent"); continue
+
+        # --- no winners: mark settled, money stays in vault (becomes surplus for future pots) ---
+        if not winners:
+            turso_query("INSERT OR IGNORE INTO vault_settled (pool_key, season, pool_type, tier, mw1, mw2, result1, result2, total_pot, winners, paid_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        [targ(pool_key), iarg(season), iarg(ptype), iarg(tier), iarg(mw1), iarg(mw2), iarg(r1), iarg(r2), iarg(total_pot), iarg(0), iarg(int(time.time()))])
+            for j in joins:
+                turso_query("UPDATE vault_joins SET settled=1 WHERE txid=?", [targ(j["txid"])])
+            print(f"  No winners - settled, ${total_pot/1000000:.2f} stays in vault"); continue
+
+        # --- winners: split pot minus 5% fee ---
+        winners_share = total_pot * (10000 - FEE_BPS) // 10000
+        per_winner = winners_share // len(winners)
+        if per_winner <= 0:
+            print(f"  ERROR {label}: per-winner payout is 0, skipping (pot too small for {len(winners)} winners)"); continue
+        balance = vault_usdc_balance()
+        need = per_winner * len(winners)
+        if balance < need:
+            print(f"  ERROR {label}: vault USDC balance ${balance/1000000:.2f} < needed ${need/1000000:.2f} - skipping, will retry next run"); continue
+        for j in winners:
+            # Idempotency: skip if this wallet was already paid for this pot.
+            try:
+                paid_rows = turso_rows("SELECT id FROM vault_payouts WHERE wallet=? AND pool_key=? LIMIT 1",
+                                       [targ(j["wallet"]), targ(pool_key)])
+                if paid_rows:
+                    print(f"  Already paid {j['wallet'][:8]}... for {pool_key} - skipping, marking settled")
+                    turso_query("UPDATE vault_joins SET settled=1, paid=1, paid_amount=? WHERE txid=?",
+                                [iarg(per_winner), targ(j["txid"])])
+                    continue
+            except Exception: pass
+            try:
+                params = client.suggested_params(); params.fee = 2000; params.flat_fee = True
+                txn = ApplicationCallTxn(sender=addr, sp=params, index=VAULT_APP_ID, on_complete=0,
+                    app_args=[b"pay", encoding.decode_address(j["wallet"]), per_winner.to_bytes(8, "big")],
+                    foreign_assets=[USDC_ID])
+                txid = client.send_transaction(txn.sign(sk)); wait_for_confirmation(client, txid, 10)
+                print(f"  PAID {j['wallet']} ${per_winner/1000000:.2f} tx {txid}")
+                turso_query("INSERT OR IGNORE INTO vault_payouts (wallet, pool_key, amount, reason, txid, paid_at) VALUES (?, ?, ?, ?, ?, ?)",
+                            [targ(j["wallet"]), targ(pool_key), iarg(per_winner), targ("win"), targ(txid), iarg(int(time.time()))])
+                turso_query("UPDATE vault_joins SET settled=1, paid=1, paid_amount=?, paid_tx=? WHERE txid=?",
+                            [iarg(per_winner), targ(txid), targ(j["txid"])])
+            except Exception as e:
+                print(f"  PAY FAILED {j['wallet']} ${per_winner/1000000:.2f}: {e} - will retry next run")
+                # Do not mark settled - next run retries this winner.
+        # Losers: settled, no pay.
+        for j in joins:
+            if j not in winners:
+                turso_query("UPDATE vault_joins SET settled=1 WHERE txid=?", [targ(j["txid"])])
+        turso_query("INSERT OR IGNORE INTO vault_settled (pool_key, season, pool_type, tier, mw1, mw2, result1, result2, total_pot, winners, paid_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [targ(pool_key), iarg(season), iarg(ptype), iarg(tier), iarg(mw1), iarg(mw2), iarg(r1), iarg(r2), iarg(total_pot), iarg(len(winners)), iarg(int(time.time()))])
+        print(f"  Done {label}: {len(winners)} winner(s) x ${per_winner/1000000:.2f} = ${need/1000000:.2f} paid, fee ${((total_pot - winners_share) + (winners_share - need))/1000000:.2f} stays in vault")
+    print("Keeper-vault done.")
+
+if __name__ == "__main__":
+    main()
