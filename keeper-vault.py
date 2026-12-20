@@ -296,9 +296,8 @@ def main():
     m = " ".join(os.environ["DEPLOYER_MNEMONIC"].split())
     sk = mnemonic.to_private_key(m); addr = account.address_from_private_key(sk)
     client = algod.AlgodClient("", ALGOD_URL)
-    # Vault app address = sha512_256("appID" || app_id)
-    from algosdk import logic as _logic
-    vault_addr = _logic.address(VAULT_APP_ID)
+    # Vault address for testnet app 781757663 - hardcoded so phone edit is 1 line
+    vault_addr = "HC7R7CD3KQX6OY6P3V3QZYL37M7O7XIY7QOK373SEK2WO3BFG53RC7QBQE"
     print(f"Vault address: {vault_addr}  Admin: {addr}")
 
     def vault_usdc_balance():
