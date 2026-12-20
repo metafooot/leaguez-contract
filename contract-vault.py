@@ -82,22 +82,17 @@ def approval():
         Approve(),
     ])
 
-    program = Cond(
+    method = Txn.application_args[0]
+    return Cond(
         [Txn.application_id() == Int(0), on_create],
-        [Txn.on_completion() == OnComplete.NoOp, Seq([
-            Cond(
-                [Txn.application_args[0] == Bytes("optin"), on_optin],
-                [Txn.application_args[0] == Bytes("join"), on_join],
-                [Txn.application_args[0] == Bytes("pay"), on_pay],
-            ),
-            Reject(),
-        ])],
-        [Txn.on_completion() == OnComplete.OptIn, Approve()],
+        [Txn.on_completion() == OnComplete.DeleteApplication, Reject()],
+        [Txn.on_completion() == OnComplete.UpdateApplication, Reject()],
         [Txn.on_completion() == OnComplete.CloseOut, Approve()],
-        [Txn.on_completion() == OnComplete.UpdateApplication, Assert(is_admin)],
-        [Txn.on_completion() == OnComplete.DeleteApplication, Assert(is_admin)],
+        [Txn.on_completion() == OnComplete.OptIn, Approve()],
+        [method == Bytes("optin"), on_optin],
+        [method == Bytes("join"), on_join],
+        [method == Bytes("pay"), on_pay],
     )
-    return program
 
 def clear():
     return Approve()
