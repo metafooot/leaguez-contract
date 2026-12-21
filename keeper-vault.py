@@ -12,7 +12,9 @@
 #      scores - only uses scores the app already saved in Turso.
 #   3) PAY - For each finished (season,type,tier,mw1,mw2) group: pot = sum of tiers in
 #      group, winners split pot minus 5% fee. Keeper calls vault Pay once per winner.
-#      Idempotent: paid flag + vault_payouts + vault_settled, checked before every Pay.
+#      Idempotent: paid flag + vault_payouts + vault_settled + vault_fees, checked before every Pay.
+#      Fee: 5% of pot for BOTH Featured and Survival when there is a winner payout.
+#      Fee is paid to ADMIN_ADDR in the same run, right after winners. No fee on refund / no winners / rollover.
 #      Losers and no-winner groups are marked settled (no Pay) so they are never retried.
 #
 # Tables keeper creates (idempotent, safe to re-run):
@@ -39,7 +41,8 @@ USDC_ID = 10458941 if NETWORK == "testnet" else 31566704
 ALGOD_URL = "https://testnet-api.algonode.cloud" if NETWORK == "testnet" else "https://mainnet-api.algonode.cloud"
 INDEXER_URL = "https://testnet-idx.algonode.cloud" if NETWORK == "testnet" else "https://mainnet-idx.algonode.cloud"
 DRY_RUN = os.environ.get("DRY_RUN", "0") == "1"
-FEE_BPS = 500  # 5% stays in vault. Winners split 95%.
+FEE_BPS = 500  # 5% fee for BOTH Featured and Survival. Winners split 95%, fee goes to ADMIN_ADDR.
+ADMIN_ADDR = "6WK3X6RWA6MJOTIXXT7NVHLHR2Z5WY7IVXLVT7MZFJJJ762P3GMFIHDY24"  # creator commission
 
 VIRTUAL_TEAMS = ["Lions","Tigers","Eagles","Sharks","Wolves","Bears","Falcons","Panthers",
                  "Hawks","Cobras","Rhinos","Leopards","Vipers","Stallions","Jaguars",
@@ -76,6 +79,7 @@ def ensure_tables():
     try: turso_query("CREATE UNIQUE INDEX IF NOT EXISTS vault_payouts_wallet_key ON vault_payouts (wallet, pool_key)")
     except Exception: pass
     turso_query("CREATE TABLE IF NOT EXISTS vault_settled (pool_key TEXT PRIMARY KEY, season INTEGER, pool_type INTEGER, tier INTEGER, mw1 INTEGER, mw2 INTEGER, result1 INTEGER, result2 INTEGER, total_pot INTEGER, winners INTEGER, paid_at INTEGER)")
+    turso_query("CREATE TABLE IF NOT EXISTS vault_fees (pool_key TEXT PRIMARY KEY, season INTEGER, pool_type INTEGER, tier INTEGER, mw1 INTEGER, mw2 INTEGER, fee_amount INTEGER, txid TEXT, paid_at INTEGER)")
     # Paid/settled flags for vault_joins if table was created by an older run without them.
     for col, ddl in [("settled", "ALTER TABLE vault_joins ADD COLUMN settled INTEGER DEFAULT 0"),
                      ("paid_amount", "ALTER TABLE vault_joins ADD COLUMN paid_amount INTEGER DEFAULT 0"),
@@ -296,8 +300,9 @@ def main():
     m = " ".join(os.environ["DEPLOYER_MNEMONIC"].split())
     sk = mnemonic.to_private_key(m); addr = account.address_from_private_key(sk)
     client = algod.AlgodClient("", ALGOD_URL)
-    # Vault address for testnet app 781757663 - hardcoded so phone edit is 1 line
-    vault_addr = "HC7R7CD3KQX6OY6P3V3QZYL37M7O7XIY7QOK373SEK2WO3BFG53RC7QBQE"
+    # Vault app address = sha512_256("appID" || app_id)
+    from algosdk import logic as _logic
+    vault_addr = _logic.address(VAULT_APP_ID)
     print(f"Vault address: {vault_addr}  Admin: {addr}")
 
     def vault_usdc_balance():
@@ -308,6 +313,40 @@ def main():
         except Exception as e:
             print("  vault balance read failed:", e)
         return 0
+
+    def pay_fee(pool_key, season, ptype, tier, mw1, mw2, fee_amount):
+        # Pays creator commission to ADMIN_ADDR once per pool. Idempotent via vault_fees.
+        # Returns True if paid or already paid, False if skipped / failed (will retry next run).
+        if fee_amount <= 0:
+            return True
+        try:
+            already = turso_rows("SELECT pool_key FROM vault_fees WHERE pool_key=? LIMIT 1", [targ(pool_key)])
+            if already:
+                print(f"  Fee already paid for {pool_key} - skipping")
+                return True
+        except Exception:
+            pass
+        if DRY_RUN:
+            print(f"  [DRY RUN] would pay fee ${fee_amount/1000000:.5f} to admin for {pool_key}")
+            return True
+        # Balance check - vault must still hold the fee after winners were paid.
+        bal = vault_usdc_balance()
+        if bal < fee_amount:
+            print(f"  FEE SKIP {pool_key}: vault balance ${bal/1000000:.2f} < fee ${fee_amount/1000000:.5f} - will retry next run")
+            return False
+        try:
+            params = client.suggested_params(); params.fee = 2000; params.flat_fee = True
+            txn = ApplicationCallTxn(sender=addr, sp=params, index=VAULT_APP_ID, on_complete=0,
+                app_args=[b"pay", encoding.decode_address(ADMIN_ADDR), int(fee_amount).to_bytes(8, "big")],
+                foreign_assets=[USDC_ID])
+            txid = client.send_transaction(txn.sign(sk)); wait_for_confirmation(client, txid, 10)
+            print(f"  FEE PAID {pool_key} ${fee_amount/1000000:.5f} to admin tx {txid}")
+            turso_query("INSERT OR IGNORE INTO vault_fees (pool_key, season, pool_type, tier, mw1, mw2, fee_amount, txid, paid_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        [targ(pool_key), iarg(season), iarg(ptype), iarg(tier), iarg(mw1), iarg(mw2), iarg(int(fee_amount)), targ(txid), iarg(int(time.time()))])
+            return True
+        except Exception as e:
+            print(f"  FEE FAILED {pool_key} ${fee_amount/1000000:.5f}: {e} - will retry next run")
+            return False
 
     for (season, ptype, tier, mw1, mw2), joins in sorted(groups.items()):
         pool_key = f"{season}-{ptype}-{tier}-{mw1}-{mw2}"
@@ -379,9 +418,42 @@ def main():
         for j in joins:
             if j not in winners:
                 turso_query("UPDATE vault_joins SET settled=1 WHERE txid=?", [targ(j["txid"])])
+        # --- fee: 5% for BOTH Featured and Survival, paid to admin in same run ---
+        fee_amount = total_pot - need  # = 5% + integer-division remainder, so vault never keeps dust
+        if fee_amount > 0:
+            pay_fee(pool_key, season, ptype, tier, mw1, mw2, fee_amount)
+        else:
+            print(f"  No fee for {pool_key} (fee_amount={fee_amount})")
         turso_query("INSERT OR IGNORE INTO vault_settled (pool_key, season, pool_type, tier, mw1, mw2, result1, result2, total_pot, winners, paid_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     [targ(pool_key), iarg(season), iarg(ptype), iarg(tier), iarg(mw1), iarg(mw2), iarg(r1), iarg(r2), iarg(total_pot), iarg(len(winners)), iarg(int(time.time()))])
-        print(f"  Done {label}: {len(winners)} winner(s) x ${per_winner/1000000:.2f} = ${need/1000000:.2f} paid, fee ${((total_pot - winners_share) + (winners_share - need))/1000000:.2f} stays in vault")
+        print(f"  Done {label}: {len(winners)} winner(s) x ${per_winner/1000000:.2f} = ${need/1000000:.2f} paid, fee ${fee_amount/1000000:.5f} to admin")
+    # --- backfill: old settled pools with winners but no fee row yet (e.g. Owls $0.015) ---
+    try:
+        settled_rows = turso_rows("SELECT pool_key, season, pool_type, tier, mw1, mw2, total_pot, winners FROM vault_settled WHERE winners > 0")
+        for r in settled_rows:
+            try:
+                b_pool_key = str(v(r[0]) or "")
+                b_season, b_ptype, b_tier, b_mw1, b_mw2 = int(v(r[1])), int(v(r[2])), int(v(r[3])), int(v(r[4])), int(v(r[5]))
+                b_total, b_winners = int(v(r[6])), int(v(r[7]))
+                already = turso_rows("SELECT pool_key FROM vault_fees WHERE pool_key=? LIMIT 1", [targ(b_pool_key)])
+                if already:
+                    continue
+                # fee = total_pot - sum already paid to winners for this pool
+                prow = turso_rows("SELECT amount FROM vault_payouts WHERE pool_key=?", [targ(b_pool_key)])
+                paid_sum = sum(int(v(x[0]) or 0) for x in prow)
+                b_fee = b_total - paid_sum
+                if b_fee <= 0:
+                    print(f"  Backfill skip {b_pool_key}: fee={b_fee}")
+                    continue
+                print(f"  Backfill fee {b_pool_key}: pot ${b_total/1000000:.2f} paid ${paid_sum/1000000:.2f} fee ${b_fee/1000000:.5f}")
+                if DRY_RUN:
+                    print(f"  [DRY RUN] would pay backfill fee ${b_fee/1000000:.5f} for {b_pool_key}")
+                    continue
+                pay_fee(b_pool_key, b_season, b_ptype, b_tier, b_mw1, b_mw2, b_fee)
+            except Exception as e:
+                print(f"  Backfill fee failed for row: {e}")
+    except Exception as e:
+        print(f"  Backfill scan failed: {e}")
     print("Keeper-vault done.")
 
 if __name__ == "__main__":
