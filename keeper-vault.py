@@ -1,5 +1,12 @@
-# Keeper VAULT - V57 - Way 2 - Pays vault winners. Replaces keeper-V50 for vault pools.
-# V57: 1 chain tx = 1 entry. Turso rows deduped against chain rows (count-aware). Unlimited joins paid per ENTRY, not per wallet.
+# Keeper VAULT - V58 - Way 2 - Pays vault winners. Replaces keeper-V50 for vault pools.
+# V58 FIX - S23 $3 paid as S21 $3: chain join has NO season in args, keeper guessed season with LIMIT 1
+# (no tier/pick/time filter). New S23 MW3 $1/$3 chain rows got season=21 from old S21 MW3 rows,
+# dedupe (grouped by season) could not match them to the correct S23 Turso rows, so 1 real join
+# became 2 vault_joins rows: S23 (SKIP, correct) + S21 (SETTLE + PAID, wrong, using old result).
+# V58: season_for_wallet_mw now matches tier+pick+mw2 AND closest joined_at to chain time, returns 0
+# (skip chain row, Turso row already covers it) if no confident match. Plus repair_mislabeled_chain_rows()
+# deletes wrong-season chain duplicates and transfers any already-paid amount to the correct Turso row,
+# so the S23 rows do NOT pay a second time. V57: 1 chain tx = 1 entry. Turso rows deduped against chain rows (count-aware). Unlimited joins paid per ENTRY, not per wallet.
 # Old keeper-V50 only knows old pools: it calls create_pool / post_result on the OLD pool app.
 # It NEVER reads my_pool_joins and NEVER calls vault Pay, which is why Owls won but
 # nobody got paid. This keeper does the vault job:
@@ -215,30 +222,55 @@ def sync_from_turso():
     print(f"Synced {n} vault joins from Turso my_pool_entries")
     return n
 
-def season_for_wallet_mw(wallet, mw1, ptype):
-    # Season for a chain join: prefer Turso row for same wallet+MW+type, else vault_joins, else max season in matches.
-    try:
-        rows = []
-        try:
-            rows = turso_rows("SELECT season FROM my_pool_entries WHERE wallet=? AND mw1=? AND pool_type=? LIMIT 1",
-                               [targ(wallet), iarg(mw1), iarg(ptype)])
-        except Exception: rows = []
-        if not rows:
-            rows = turso_rows("SELECT season FROM my_pool_joins WHERE wallet=? AND mw1=? AND pool_type=? LIMIT 1",
-                               [targ(wallet), iarg(mw1), iarg(ptype)])
-        if rows and v(rows[0][0]) is not None: return int(v(rows[0][0]))
-    except Exception: pass
-    try:
-        rows = turso_rows("SELECT season FROM vault_joins WHERE wallet=? AND mw1=? AND pool_type=? LIMIT 1",
-                          [targ(wallet), iarg(mw1), iarg(ptype)])
-        if rows and v(rows[0][0]) is not None: return int(v(rows[0][0]))
-    except Exception: pass
-    try:
-        rows = turso_rows("SELECT id FROM matches")
-        seasons = {season_from_id(str(v(r[0]) or "")) for r in rows}
-        seasons.discard(0)
-        return max(seasons) if seasons else 0
+def _norm_ts(ts):
+    # App writes Turso joined_at in MILLISECONDS (System.currentTimeMillis), chain round-time is SECONDS.
+    try: ts = int(ts or 0)
     except Exception: return 0
+    if ts > 10000000000: return ts // 1000
+    return ts
+
+def season_for_wallet_mw(wallet, mw1, ptype, tier=None, pick1=None, pick2=None, mw2=None, chain_time=None):
+    # V58: Season for a chain join. Chain args carry NO season (Pool.joinVault: join, type, tier, mw1, mw2, pick1, pick2).
+    # Turso my_pool_entries DOES carry the true season. Old code did LIMIT 1 on (wallet, mw1, type) with no
+    # tier/pick/time filter, so a new S23 MW3 $3 chain join could pick up an old S21 MW3 $0.30 row's season=21.
+    # New: only accept a Turso row that matches tier + pick1 (+ mw2/pick2 for Survival) AND is closest in time
+    # to the chain tx. If no confident match, return 0 -> caller SKIPS the chain row (Turso row already covers it).
+    # Never guess max season: guessing is what paid S23 bets with S21 results.
+    try:
+        cands = []
+        for tbl in ("my_pool_entries", "my_pool_joins"):
+            try:
+                rows = turso_rows(f"SELECT season, tier, pick1, pick2, mw2, joined_at FROM {tbl} WHERE wallet=? AND mw1=? AND pool_type=?",
+                                   [targ(wallet), iarg(mw1), iarg(ptype)])
+            except Exception:
+                rows = []
+            for r in rows:
+                try:
+                    s, tr, pk1, pk2, m2, ja = int(v(r[0]) or 0), int(v(r[1]) or 0), int(v(r[2]) or 0), int(v(r[3]) or 0), int(v(r[4]) or 0), _norm_ts(v(r[5]))
+                except Exception:
+                    continue
+                if s <= 0: continue
+                # Exact-match filter when caller supplied tier/pick (all current callers do).
+                if tier is not None and tr != int(tier): continue
+                if pick1 is not None and pk1 != int(pick1): continue
+                if mw2 is not None and m2 != int(mw2): continue
+                if ptype == 1 and pick2 is not None and pk2 != int(pick2): continue
+                cands.append((s, ja))
+            if cands:
+                break  # my_pool_entries wins; only fall back to my_pool_joins if entries has no match
+        if not cands:
+            return 0
+        if chain_time:
+            ct = _norm_ts(chain_time)
+            # Closest in time wins. Reject if even the closest is > 2h away - that is a different season's join, not this one.
+            best_s, best_ja = min(cands, key=lambda x: abs(x[1] - ct) if x[1] else 10**9)
+            if best_ja and abs(best_ja - ct) > 7200:
+                return 0
+            return int(best_s)
+        # No chain time: most recent wins (new joins are the ones keeper is syncing now).
+        return int(max(cands, key=lambda x: x[1])[0])
+    except Exception:
+        return 0
 
 def sync_from_indexer():
     # Chain is truth for WHO joined. Indexer: all Join app-calls to the vault app.
@@ -266,8 +298,14 @@ def sync_from_indexer():
                 if not wallet or tier not in (300000, 1000000, 3000000): continue
                 if ptype not in (0, 1) or not (1 <= pick1 <= 3): continue
                 if ptype == 1 and not (1 <= pick2 <= 3): continue
-                season = season_for_wallet_mw(wallet, mw1, ptype)
-                if season <= 0: continue
+                chain_time = int(tx.get("round-time", 0) or 0)
+                season = season_for_wallet_mw(wallet, mw1, ptype, tier=tier, pick1=pick1, pick2=pick2, mw2=mw2, chain_time=chain_time)
+                if season <= 0:
+                    # V58: no confident Turso twin (tier+pick+time). Do NOT guess a season - the Turso row
+                    # already covers this join, and a guessed season creates a duplicate S21 row that pays
+                    # with the wrong season's result. Skipped chain rows are retried next run when Turso exists.
+                    print(f"  indexer txn skipped: no Turso twin for wallet {wallet[:6]}... mw{mw1} tier {tier} pick {pick1} - season unknown, Turso row covers it")
+                    continue
                 turso_query(
                     "INSERT OR IGNORE INTO vault_joins (txid, wallet, pool_type, tier, season, mw1, mw2, pick1, pick2, joined_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     [targ(tx.get("id", "")), targ(wallet), iarg(ptype), iarg(tier), iarg(season), iarg(mw1), iarg(mw2), iarg(pick1), iarg(pick2), iarg(int(tx.get("round-time", 0) or 0))])
@@ -306,6 +344,85 @@ def dedupe_turso_vs_chain():
         print(f"Deduped {deleted} Turso row(s) that already had a matching chain row")
     return deleted
 
+
+def repair_mislabeled_chain_rows():
+    # V58 one-time repair for the S21/S23 mislabel bug.
+    # A chain row whose season was guessed wrong looks like: same wallet/type/tier/mw1/mw2/pick1/pick2 as a
+    # Turso row, DIFFERENT season, joined_at within ~1h (same real join). A real S21 join vs a real S23 join
+    # for the same MW are days/weeks apart, so the 1h window never merges two real joins.
+    # - Chain unsettled -> delete chain row, keep correct Turso row (it will settle with the right season's result).
+    # - Chain already paid + Turso unsettled -> transfer the payment to the Turso row (mark it settled+paid),
+    #   move payout + fee records to the Turso pool_key, delete bogus settled for the chain pool if no joins
+    #   remain there, delete chain row. This stops the S23 rows paying a SECOND time when S23 finishes.
+    # - Both paid -> double-pay already happened, cannot claw back. Keep payout history, delete chain row, log it.
+    try:
+        all_rows = turso_rows("SELECT txid, wallet, pool_type, tier, season, mw1, mw2, pick1, pick2, joined_at, paid, settled, paid_amount, paid_tx FROM vault_joins")
+    except Exception as e:
+        print("repair read failed:", e); return 0
+    def _row(r):
+        return {"txid": str(v(r[0]) or ""), "wallet": str(v(r[1]) or ""), "ptype": int(v(r[2]) or 0), "tier": int(v(r[3]) or 0),
+                "season": int(v(r[4]) or 0), "mw1": int(v(r[5]) or 0), "mw2": int(v(r[6]) or 0),
+                "pick1": int(v(r[7]) or 0), "pick2": int(v(r[8]) or 0), "joined_at": _norm_ts(v(r[9])),
+                "paid": int(v(r[10]) or 0), "settled": int(v(r[11]) or 0),
+                "paid_amount": int(v(r[12]) or 0), "paid_tx": str(v(r[13]) or "")}
+    turso_list = [_row(r) for r in all_rows if str(v(r[0]) or "").startswith("turso-")]
+    chain_list = [_row(r) for r in all_rows if not str(v(r[0]) or "").startswith("turso-")]
+    repaired = 0
+    for ch in chain_list:
+        # Find closest Turso twin: same join identity, different season, close in time.
+        best = None; best_dt = None
+        for tu in turso_list:
+            if tu["wallet"] != ch["wallet"]: continue
+            if tu["ptype"] != ch["ptype"] or tu["tier"] != ch["tier"]: continue
+            if tu["mw1"] != ch["mw1"] or tu["mw2"] != ch["mw2"]: continue
+            if tu["pick1"] != ch["pick1"] or tu["pick2"] != ch["pick2"]: continue
+            if tu["season"] == ch["season"]: continue
+            if not tu["joined_at"] or not ch["joined_at"]: continue
+            dt = abs(tu["joined_at"] - ch["joined_at"])
+            if dt > 3600: continue
+            if best_dt is None or dt < best_dt: best, best_dt = tu, dt
+        if best is None: continue
+        ch_key = f"{ch['season']}-{ch['ptype']}-{ch['tier']}-{ch['mw1']}-{ch['mw2']}"
+        tu_key = f"{best['season']}-{best['ptype']}-{best['tier']}-{best['mw1']}-{best['mw2']}"
+        try:
+            if ch["settled"] or ch["paid"]:
+                if not best["settled"] and not best["paid"]:
+                    # Transfer payment to the correct Turso row so it never pays again.
+                    turso_query("UPDATE vault_joins SET settled=1, paid=?, paid_amount=?, paid_tx=? WHERE txid=?",
+                                [iarg(ch["paid"] or 1), iarg(ch["paid_amount"]), targ(ch["paid_tx"]), targ(best["txid"])])
+                    turso_query("UPDATE vault_payouts SET pool_key=?, join_txid=? WHERE join_txid=? AND pool_key=?",
+                                [targ(tu_key), targ(best["txid"]), targ(ch["txid"]), targ(ch_key)])
+                    # Fee: move it to the true pool if the true pool has no fee row yet.
+                    try:
+                        has_fee = turso_rows("SELECT pool_key FROM vault_fees WHERE pool_key=? LIMIT 1", [targ(tu_key)])
+                        if not has_fee:
+                            turso_query("UPDATE vault_fees SET pool_key=?, season=? WHERE pool_key=?",
+                                        [targ(tu_key), iarg(best["season"]), targ(ch_key)])
+                    except Exception: pass
+                    print(f"  REPAIR paid chain {ch_key} -> Turso {tu_key} wallet {ch['wallet'][:6]}... amount ${ch['paid_amount']/1000000:.2f} (already paid, S{best['season']} row now marked paid, will NOT pay again)")
+                else:
+                    print(f"  REPAIR DOUBLE-PAY already happened: chain {ch_key} + Turso {tu_key} both settled - keeping payout history, deleting duplicate chain row")
+            else:
+                print(f"  REPAIR unsettled chain {ch_key} -> Turso {tu_key} wallet {ch['wallet'][:6]}... deleting wrong-season chain row")
+            # Delete the wrong-season chain row.
+            turso_query("DELETE FROM vault_joins WHERE txid=?", [targ(ch["txid"])])
+            # Bogus settled row for the chain pool: delete only if no joins remain for that pool.
+            try:
+                left = turso_rows("SELECT COUNT(*) FROM vault_joins WHERE season=? AND pool_type=? AND tier=? AND mw1=? AND mw2=?",
+                                  [iarg(ch["season"]), iarg(ch["ptype"]), iarg(ch["tier"]), iarg(ch["mw1"]), iarg(ch["mw2"])])
+                if left and int(v(left[0][0]) or 0) == 0:
+                    turso_query("DELETE FROM vault_settled WHERE pool_key=?", [targ(ch_key)])
+                    print(f"  REPAIR deleted bogus settled {ch_key} (no real joins left there)")
+            except Exception: pass
+            repaired += 1
+            # This Turso row is now handled - remove it from further matching this run.
+            turso_list = [x for x in turso_list if x["txid"] != best["txid"]]
+        except Exception as e:
+            print(f"  repair pair skipped {ch_key} -> {tu_key}: {e}")
+    if repaired:
+        print(f"Repaired {repaired} mislabeled chain row(s) (wrong season, Turso season kept)")
+    return repaired
+
 # ---------- pay ----------
 def main():
     if not os.environ.get("DEPLOYER_MNEMONIC") or len(os.environ["DEPLOYER_MNEMONIC"].split()) != 25:
@@ -324,6 +441,7 @@ def main():
     sync_from_turso()
     sync_from_indexer()
     dedupe_turso_vs_chain()  # V57: 1 chain tx = 1 entry. Turso rows that already have a chain row are deleted.
+    repair_mislabeled_chain_rows()  # V58: chain rows with guessed wrong season (e.g. S23 filed as S21) - delete / transfer payment to correct Turso row.
 
     # Matches (source of results) - only saved scores count.
     try:
