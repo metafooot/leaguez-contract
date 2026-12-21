@@ -301,8 +301,11 @@ def main():
     sk = mnemonic.to_private_key(m); addr = account.address_from_private_key(sk)
     client = algod.AlgodClient("", ALGOD_URL)
     # Vault app address = sha512_256("appID" || app_id)
-    from algosdk import logic as _logic
-    vault_addr = _logic.address(VAULT_APP_ID)
+    # Old code used logic.address(app_id) which fails on new py-algorand-sdk
+    # (it expects bytes, not int -> TypeError: can't concat int to bytes).
+    # Compute it directly with hashlib so it works on any SDK version.
+    import hashlib
+    vault_addr = encoding.encode_address(hashlib.new("sha512_256", b"appID" + int(VAULT_APP_ID).to_bytes(8, "big")).digest())
     print(f"Vault address: {vault_addr}  Admin: {addr}")
 
     def vault_usdc_balance():
