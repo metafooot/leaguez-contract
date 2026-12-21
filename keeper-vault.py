@@ -1,4 +1,5 @@
-# Keeper VAULT - Way 2 - Pays vault winners. Replaces keeper-V50 for vault pools.
+# Keeper VAULT - V57 - Way 2 - Pays vault winners. Replaces keeper-V50 for vault pools.
+# V57: 1 chain tx = 1 entry. Turso rows deduped against chain rows (count-aware). Unlimited joins paid per ENTRY, not per wallet.
 # Old keeper-V50 only knows old pools: it calls create_pool / post_result on the OLD pool app.
 # It NEVER reads my_pool_joins and NEVER calls vault Pay, which is why Owls won but
 # nobody got paid. This keeper does the vault job:
@@ -76,7 +77,13 @@ def ensure_tables():
     turso_query("CREATE TABLE IF NOT EXISTS vault_joins (txid TEXT PRIMARY KEY, wallet TEXT, pool_type INTEGER, tier INTEGER, season INTEGER, mw1 INTEGER, mw2 INTEGER, pick1 INTEGER, pick2 INTEGER, joined_at INTEGER, paid INTEGER DEFAULT 0, settled INTEGER DEFAULT 0, paid_amount INTEGER DEFAULT 0, paid_tx TEXT DEFAULT '')")
     turso_query("CREATE TABLE IF NOT EXISTS vault_payouts (id INTEGER PRIMARY KEY AUTOINCREMENT, wallet TEXT, pool_key TEXT, amount INTEGER, reason TEXT, txid TEXT, paid_at INTEGER)")
     # UNIQUE guard against double-pay if keeper crashes between Pay and flag update.
-    try: turso_query("CREATE UNIQUE INDEX IF NOT EXISTS vault_payouts_wallet_key ON vault_payouts (wallet, pool_key)")
+    # V57: payouts are per ENTRY, not per wallet+pool. Old UNIQUE (wallet, pool_key) would block a 2nd winning entry for same wallet.
+    # Drop it, add join_txid column, UNIQUE on (join_txid, pool_key, wallet) so each chain entry pays once, but 2 entries for same wallet pay twice.
+    try: turso_query("ALTER TABLE vault_payouts ADD COLUMN join_txid TEXT DEFAULT ''")
+    except Exception: pass
+    try: turso_query("DROP INDEX IF EXISTS vault_payouts_wallet_key")
+    except Exception: pass
+    try: turso_query("CREATE UNIQUE INDEX IF NOT EXISTS vault_payouts_join_entry ON vault_payouts (join_txid, pool_key, wallet)")
     except Exception: pass
     turso_query("CREATE TABLE IF NOT EXISTS vault_settled (pool_key TEXT PRIMARY KEY, season INTEGER, pool_type INTEGER, tier INTEGER, mw1 INTEGER, mw2 INTEGER, result1 INTEGER, result2 INTEGER, total_pot INTEGER, winners INTEGER, paid_at INTEGER)")
     turso_query("CREATE TABLE IF NOT EXISTS vault_fees (pool_key TEXT PRIMARY KEY, season INTEGER, pool_type INTEGER, tier INTEGER, mw1 INTEGER, mw2 INTEGER, fee_amount INTEGER, txid TEXT, paid_at INTEGER)")
@@ -170,35 +177,55 @@ def fixture_result(matches, season, mw, home, away):
 
 # ---------- sync joins ----------
 def sync_from_turso():
-    # my_pool_joins: one row per pool_id PER WALLET in theory, but PRIMARY KEY pool_id means
-    # a 2nd joiner overwrites the 1st. Keeper still reads it - it carries season + pick.
+    # V57: App writes 1 row per JOIN to my_pool_entries (entry_id PK). Old my_pool_joins (pool_id PK) kept as fallback for pre-V57 joins.
+    # Turso rows are TEMPORARY: dedupe_turso_vs_chain() deletes them once the matching chain row arrives, so 1 join never counts twice.
+    # txid uses entry_id, so 2 joins in same tier by same wallet get 2 different txids, not 1.
     try:
-        rows = turso_rows("SELECT pool_id, pool_type, tier, season, mw1, mw2, pick1, pick2, joined_at, wallet FROM my_pool_joins")
-    except Exception as e:
-        print("my_pool_joins read failed:", e); return 0
+        rows = turso_rows("SELECT entry_id, pool_id, pool_type, tier, season, mw1, mw2, pick1, pick2, joined_at, wallet FROM my_pool_entries")
+        from_entries = True
+    except Exception:
+        rows = []
+        from_entries = False
+    if not from_entries:
+        try:
+            rows = turso_rows("SELECT pool_id, pool_type, tier, season, mw1, mw2, pick1, pick2, joined_at, wallet FROM my_pool_joins")
+        except Exception as e:
+            print("my_pool_joins read failed:", e); return 0
     n = 0
     for r in rows:
         try:
-            pool_id, ptype, tier, season, mw1, mw2, pick1, pick2, joined_at, wallet = (
-                int(v(r[0])), int(v(r[1])), int(v(r[2])), int(v(r[3])), int(v(r[4])),
-                int(v(r[5])), int(v(r[6])), int(v(r[7])), int(v(r[8]) or 0), str(v(r[9]) or ""))
+            if from_entries:
+                entry_id, pool_id, ptype, tier, season, mw1, mw2, pick1, pick2, joined_at, wallet = (
+                    int(v(r[0]) or 0), int(v(r[1])), int(v(r[2])), int(v(r[3])), int(v(r[4])),
+                    int(v(r[5])), int(v(r[6])), int(v(r[7])), int(v(r[8]) or 0), int(v(r[9]) or 0), str(v(r[10]) or ""))
+            else:
+                entry_id = 0
+                pool_id, ptype, tier, season, mw1, mw2, pick1, pick2, joined_at, wallet = (
+                    int(v(r[0])), int(v(r[1])), int(v(r[2])), int(v(r[3])), int(v(r[4])),
+                    int(v(r[5])), int(v(r[6])), int(v(r[7])), int(v(r[8]) or 0), str(v(r[9]) or ""))
             if not wallet or pool_id < 900000000: continue  # only vault synthetic ids (>=900M)
             if not (1 <= pick1 <= 3): continue
-            txid = f"turso-{pool_id}-{wallet}"
+            txid = f"turso-entry-{entry_id}-{wallet}" if from_entries and entry_id > 0 else f"turso-{pool_id}-{wallet}"
             turso_query(
                 "INSERT OR IGNORE INTO vault_joins (txid, wallet, pool_type, tier, season, mw1, mw2, pick1, pick2, joined_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [targ(txid), targ(wallet), iarg(ptype), iarg(tier), iarg(season), iarg(mw1), iarg(mw2), iarg(pick1), iarg(pick2), iarg(joined_at)])
             n += 1
         except Exception as e:
             print("  turso join row skipped:", e)
-    print(f"Synced {n} vault joins from Turso my_pool_joins")
+    print(f"Synced {n} vault joins from Turso my_pool_entries")
     return n
 
 def season_for_wallet_mw(wallet, mw1, ptype):
     # Season for a chain join: prefer Turso row for same wallet+MW+type, else vault_joins, else max season in matches.
     try:
-        rows = turso_rows("SELECT season FROM my_pool_joins WHERE wallet=? AND mw1=? AND pool_type=? LIMIT 1",
-                          [targ(wallet), iarg(mw1), iarg(ptype)])
+        rows = []
+        try:
+            rows = turso_rows("SELECT season FROM my_pool_entries WHERE wallet=? AND mw1=? AND pool_type=? LIMIT 1",
+                               [targ(wallet), iarg(mw1), iarg(ptype)])
+        except Exception: rows = []
+        if not rows:
+            rows = turso_rows("SELECT season FROM my_pool_joins WHERE wallet=? AND mw1=? AND pool_type=? LIMIT 1",
+                               [targ(wallet), iarg(mw1), iarg(ptype)])
         if rows and v(rows[0][0]) is not None: return int(v(rows[0][0]))
     except Exception: pass
     try:
@@ -252,6 +279,33 @@ def sync_from_indexer():
     print(f"Synced {n} vault joins from chain Indexer")
     return n
 
+def dedupe_turso_vs_chain():
+    # V57 DEDUPE: 1 join must count once, even though it appears twice (Turso row + chain row).
+    # Count-aware: for each (wallet, type, tier, season, mw, pick) group, if there are C chain rows and T Turso rows,
+    # delete min(T, C) oldest Turso rows. That keeps the count right when only some chain rows have arrived yet.
+    # Example: 2 real joins, 2 Turso + 1 chain arrived -> delete 1 Turso, leave 1 Turso + 1 chain = 2. Next run chain 2 arrives -> delete last Turso, leave 2 chain = 2.
+    # Existing duplicate (e.g. $0.30 counted twice: 1 Turso + 1 chain) is cleaned on next run: delete 1 Turso, leave 1 chain = 1.
+    try:
+        groups = turso_rows("SELECT wallet, pool_type, tier, season, mw1, mw2, pick1, pick2, COUNT(*) as c FROM vault_joins WHERE settled=0 AND txid NOT LIKE 'turso-%' GROUP BY wallet, pool_type, tier, season, mw1, mw2, pick1, pick2")
+    except Exception as e:
+        print("dedupe read failed:", e); return 0
+    deleted = 0
+    for g in groups:
+        try:
+            wallet, ptype, tier, season, mw1, mw2, pick1, pick2, chain_c = str(v(g[0]) or ""), int(v(g[1])), int(v(g[2])), int(v(g[3])), int(v(g[4])), int(v(g[5])), int(v(g[6])), int(v(g[7])), int(v(g[8]) or 0)
+            if chain_c <= 0: continue
+            turso_rows_list = turso_rows("SELECT txid FROM vault_joins WHERE settled=0 AND txid LIKE 'turso-%' AND wallet=? AND pool_type=? AND tier=? AND season=? AND mw1=? AND mw2=? AND pick1=? AND pick2=? ORDER BY joined_at ASC, txid ASC",
+                                          [targ(wallet), iarg(ptype), iarg(tier), iarg(season), iarg(mw1), iarg(mw2), iarg(pick1), iarg(pick2)])
+            to_delete = min(len(turso_rows_list), chain_c)
+            for i in range(to_delete):
+                turso_query("DELETE FROM vault_joins WHERE txid=?", [targ(str(v(turso_rows_list[i][0]) or ""))])
+                deleted += 1
+        except Exception as e:
+            print("  dedupe group skipped:", e)
+    if deleted:
+        print(f"Deduped {deleted} Turso row(s) that already had a matching chain row")
+    return deleted
+
 # ---------- pay ----------
 def main():
     if not os.environ.get("DEPLOYER_MNEMONIC") or len(os.environ["DEPLOYER_MNEMONIC"].split()) != 25:
@@ -269,6 +323,7 @@ def main():
     ensure_tables()
     sync_from_turso()
     sync_from_indexer()
+    dedupe_turso_vs_chain()  # V57: 1 chain tx = 1 entry. Turso rows that already have a chain row are deleted.
 
     # Matches (source of results) - only saved scores count.
     try:
@@ -393,12 +448,13 @@ def main():
         if balance < need:
             print(f"  ERROR {label}: vault USDC balance ${balance/1000000:.2f} < needed ${need/1000000:.2f} - skipping, will retry next run"); continue
         for j in winners:
-            # Idempotency: skip if this wallet was already paid for this pot.
+            # V57 Idempotency: skip if THIS ENTRY (join txid) was already paid, not if the WALLET was paid for this pot.
+            # Same wallet can have 2 winning entries in same pot - both must be paid. Old check by (wallet, pool_key) would skip the 2nd.
             try:
-                paid_rows = turso_rows("SELECT id FROM vault_payouts WHERE wallet=? AND pool_key=? LIMIT 1",
-                                       [targ(j["wallet"]), targ(pool_key)])
+                paid_rows = turso_rows("SELECT id FROM vault_payouts WHERE join_txid=? AND pool_key=? AND wallet=? LIMIT 1",
+                                       [targ(j["txid"]), targ(pool_key), targ(j["wallet"])])
                 if paid_rows:
-                    print(f"  Already paid {j['wallet'][:8]}... for {pool_key} - skipping, marking settled")
+                    print(f"  Already paid entry {j['txid'][:8]}... for {pool_key} - skipping, marking settled")
                     turso_query("UPDATE vault_joins SET settled=1, paid=1, paid_amount=? WHERE txid=?",
                                 [iarg(per_winner), targ(j["txid"])])
                     continue
@@ -410,8 +466,8 @@ def main():
                     foreign_assets=[USDC_ID])
                 txid = client.send_transaction(txn.sign(sk)); wait_for_confirmation(client, txid, 10)
                 print(f"  PAID {j['wallet']} ${per_winner/1000000:.2f} tx {txid}")
-                turso_query("INSERT OR IGNORE INTO vault_payouts (wallet, pool_key, amount, reason, txid, paid_at) VALUES (?, ?, ?, ?, ?, ?)",
-                            [targ(j["wallet"]), targ(pool_key), iarg(per_winner), targ("win"), targ(txid), iarg(int(time.time()))])
+                turso_query("INSERT OR IGNORE INTO vault_payouts (wallet, pool_key, amount, reason, txid, paid_at, join_txid) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            [targ(j["wallet"]), targ(pool_key), iarg(per_winner), targ("win"), targ(txid), iarg(int(time.time())), targ(j["txid"])])
                 turso_query("UPDATE vault_joins SET settled=1, paid=1, paid_amount=?, paid_tx=? WHERE txid=?",
                             [iarg(per_winner), targ(txid), targ(j["txid"])])
             except Exception as e:
